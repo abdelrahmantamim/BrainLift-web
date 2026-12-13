@@ -12,15 +12,16 @@ import UserManagement from '../components/UserManagement'
 import SubscriptionLimits from '../components/SubscriptionLimits'
 
 export default function Dashboard() {
-  const { user, loading } = useAuth()
+  const { user, loading, connectionError, checkAuth } = useAuth()
   const router = useRouter()
   const [activeTab, setActiveTab] = useState('models')
 
   useEffect(() => {
-    if (!loading && !user) {
+    // An unreachable server is not a sign-out: stay here and offer a retry.
+    if (!loading && !user && !connectionError) {
       router.push('/login')
     }
-  }, [user, loading, router])
+  }, [user, loading, connectionError, router])
 
   if (loading) {
     return (
@@ -31,7 +32,22 @@ export default function Dashboard() {
   }
 
   if (!user) {
-    return null
+    if (!connectionError) return null
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-gray-50 px-4">
+        <div className="max-w-md w-full text-center" role="alert" data-testid="auth-unavailable">
+          <p className="text-sm text-gray-700">{connectionError}</p>
+          <button
+            type="button"
+            onClick={() => checkAuth()}
+            data-testid="auth-retry"
+            className="mt-4 inline-flex items-center px-4 py-2 border border-transparent text-sm font-medium rounded-md text-white bg-indigo-600 hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500"
+          >
+            Retry
+          </button>
+        </div>
+      </div>
+    )
   }
 
   return (

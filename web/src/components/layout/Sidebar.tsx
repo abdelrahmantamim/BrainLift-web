@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import { cn } from '@/lib/utils';
 import { useAuthStore } from '@/store/authStore';
 import { Modal } from '@/components/common/Modal';
@@ -24,7 +24,7 @@ interface SidebarProps {
 
 const navItems = [
   { path: '/dashboard', label: 'Home', icon: Home },
-  { path: '/chat', label: 'AI Chat', icon: MessageSquare },
+  { path: '/chat', label: 'Tutor', icon: MessageSquare },
   { path: '/files', label: 'Files', icon: FolderOpen },
   { path: '/flashcards', label: 'Flashcards', icon: BookOpen },
   { path: '/quizzes', label: 'Quizzes', icon: BrainCircuit },
@@ -34,14 +34,15 @@ const navItems = [
 
 export const Sidebar: React.FC<SidebarProps> = ({ isCollapsed, onToggle }) => {
   const location = useLocation();
-  const navigate = useNavigate();
   const logout = useAuthStore((state) => state.logout);
   const [hoveredItem, setHoveredItem] = useState<string | null>(null);
   const [showLogoutModal, setShowLogoutModal] = useState(false);
 
+  // Signing out belongs to the auth store end to end; the protected routes
+  // redirect to the sign-in page once the session is gone.
   const handleLogout = async () => {
+    setShowLogoutModal(false);
     await logout();
-    navigate('/auth/login');
   };
 
   return (
@@ -62,7 +63,11 @@ export const Sidebar: React.FC<SidebarProps> = ({ isCollapsed, onToggle }) => {
           )}
         </div>
         <button
+          type="button"
           onClick={onToggle}
+          aria-label={isCollapsed ? 'Expand navigation' : 'Collapse navigation'}
+          aria-expanded={!isCollapsed}
+          data-testid="sidebar-toggle"
           className="p-2 rounded-lg hover:bg-pg-cream transition-colors text-pg-navy"
         >
           {isCollapsed ? <Menu className="w-5 h-5" /> : <ChevronLeft className="w-5 h-5" />}
@@ -82,6 +87,10 @@ export const Sidebar: React.FC<SidebarProps> = ({ isCollapsed, onToggle }) => {
                   to={item.path}
                   onMouseEnter={() => setHoveredItem(item.path)}
                   onMouseLeave={() => setHoveredItem(null)}
+                  onFocus={() => setHoveredItem(item.path)}
+                  onBlur={() => setHoveredItem(null)}
+                  aria-label={isCollapsed ? item.label : undefined}
+                  aria-current={isActive ? 'page' : undefined}
                   className={cn(
                     "relative sidebar-item",
                     isActive && "sidebar-item-active",
@@ -108,7 +117,9 @@ export const Sidebar: React.FC<SidebarProps> = ({ isCollapsed, onToggle }) => {
       <div className="p-4 border-t-3 border-pg-navy">
         <div className={cn("space-y-2", isCollapsed && "flex flex-col items-center")}>
           <button
+            type="button"
             onClick={() => setShowLogoutModal(true)}
+            aria-label={isCollapsed ? 'Logout' : undefined}
             className={cn(
               "flex items-center gap-3 w-full px-3 py-2 rounded-lg hover:bg-pg-cream transition-colors text-pg-text-secondary hover:text-pg-navy font-body font-semibold",
               isCollapsed && "justify-center"

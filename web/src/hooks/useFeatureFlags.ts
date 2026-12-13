@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect } from 'react';
 import { featureFlagsService } from '@/services/featureFlags.service';
 
 interface UseFeatureFlagsResult {
@@ -7,39 +7,38 @@ interface UseFeatureFlagsResult {
   error: boolean;
 }
 
+/**
+ * Starts from the last values the server gave (kept across visits), so the
+ * app never waits on the network once it has been opened here before, and
+ * refreshes them in the background.
+ */
 export function useFeatureFlags(): UseFeatureFlagsResult {
-  const [isWebLoginEnabled, setIsWebLoginEnabled] = useState(true);
-  const [isLoading, setIsLoading] = useState(true);
+  const [lastKnown] = useState(() => featureFlagsService.getCachedFlags());
+  const [isWebLoginEnabled, setIsWebLoginEnabled] = useState(lastKnown?.['web-login-enabled'] ?? true);
+  const [isLoading, setIsLoading] = useState(lastKnown === null);
   const [error, setError] = useState(false);
-  const abortedRef = useRef(false);
 
   useEffect(() => {
-    abortedRef.current = false;
+    let cancelled = false;
 
-    const checkFlags = async () => {
-      try {
-        const webLoginEnabled = await featureFlagsService.isWebLoginEnabled();
-        if (!abortedRef.current) {
-          setIsWebLoginEnabled(webLoginEnabled);
-          setError(false);
-        }
-      } catch {
-        if (!abortedRef.current) {
-          // Default to enabled on error so users aren't locked out
-          setIsWebLoginEnabled(true);
-          setError(true);
-        }
-      } finally {
-        if (!abortedRef.current) {
-          setIsLoading(false);
-        }
-      }
-    };
-
-    checkFlags();
+    featureFlagsService
+      .isWebLoginEnabled()
+      .then((webLoginEnabled) => {
+        if (cancelled) return;
+        setIsWebLoginEnabled(webLoginEnabled);
+        setError(false);
+      })
+      .catch(() => {
+        // The last known value stays; with none, default to enabled so
+        // nobody is locked out by a failed request.
+        if (!cancelled) setError(true);
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoading(false);
+      });
 
     return () => {
-      abortedRef.current = true;
+      cancelled = true;
     };
   }, []);
 

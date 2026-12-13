@@ -1,13 +1,13 @@
 import express from 'express';
 import { requireAdminAuth } from '../middleware/adminAuth.middleware.js';
-import { getSupabase } from '../config/services.config.js';
+import { getDb } from '../config/services.config.js';
 
 const router = express.Router();
 
 // Get dashboard statistics
 router.get('/dashboard', requireAdminAuth, async (req, res) => {
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     const { timeRange = '7d' } = req.query;
     
     // Calculate date range
@@ -37,30 +37,30 @@ router.get('/dashboard', requireAdminAuth, async (req, res) => {
       { data: aiUsage }
     ] = await Promise.all([
       // Total users
-      supabase.from('profiles').select('*', { count: 'exact', head: true }),
+      db.from('profiles').select('*', { count: 'exact', head: true }),
       
       // Active users (logged in within timeRange)
-      supabase.from('profiles')
+      db.from('profiles')
         .select('*', { count: 'exact', head: true })
         .gte('last_seen', startDate.toISOString()),
       
       // Total quizzes
-      supabase.from('quizzes').select('*', { count: 'exact', head: true }),
+      db.from('quizzes').select('*', { count: 'exact', head: true }),
       
       // Total flashcard sets
-      supabase.from('flashcard_sets').select('*', { count: 'exact', head: true }),
+      db.from('flashcard_sets').select('*', { count: 'exact', head: true }),
       
       // Total files
-      supabase.from('files').select('*', { count: 'exact', head: true }),
+      db.from('files').select('*', { count: 'exact', head: true }),
       
       // Recent user signups
-      supabase.from('profiles')
+      db.from('profiles')
         .select('id, email, created_at')
         .order('created_at', { ascending: false })
         .limit(5),
       
       // AI usage stats
-      supabase.from('profiles')
+      db.from('profiles')
         .select('daily_ai_requests, monthly_ai_requests, total_ai_requests')
     ]);
     
@@ -98,7 +98,7 @@ router.get('/dashboard', requireAdminAuth, async (req, res) => {
 // Get growth statistics
 router.get('/growth', requireAdminAuth, async (req, res) => {
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     const { period = 'daily', days = 30 } = req.query;
     
     const endDate = new Date();
@@ -106,7 +106,7 @@ router.get('/growth', requireAdminAuth, async (req, res) => {
     startDate.setDate(endDate.getDate() - parseInt(days));
     
     // Get user growth data
-    const { data: users, error } = await supabase
+    const { data: users, error } = await db
       .from('profiles')
       .select('created_at')
       .gte('created_at', startDate.toISOString())
@@ -183,7 +183,7 @@ router.get('/growth', requireAdminAuth, async (req, res) => {
 // Get content statistics
 router.get('/content', requireAdminAuth, async (req, res) => {
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Get content statistics
     const [
@@ -194,7 +194,7 @@ router.get('/content', requireAdminAuth, async (req, res) => {
       { data: activeCreators }
     ] = await Promise.all([
       // Quiz statistics by difficulty
-      supabase.from('quizzes')
+      db.from('quizzes')
         .select('difficulty')
         .then(({ data }) => {
           const stats = { easy: 0, medium: 0, hard: 0 };
@@ -205,7 +205,7 @@ router.get('/content', requireAdminAuth, async (req, res) => {
         }),
       
       // Flashcard statistics
-      supabase.from('flashcard_sets')
+      db.from('flashcard_sets')
         .select('card_count')
         .then(({ data }) => {
           const totalCards = data?.reduce((sum, set) => sum + (set.card_count || 0), 0) || 0;
@@ -213,7 +213,7 @@ router.get('/content', requireAdminAuth, async (req, res) => {
         }),
       
       // File statistics by type
-      supabase.from('files')
+      db.from('files')
         .select('type')
         .then(({ data }) => {
           const stats = {};
@@ -225,7 +225,7 @@ router.get('/content', requireAdminAuth, async (req, res) => {
         }),
       
       // Popular quizzes (most attempted)
-      supabase.from('quiz_attempts')
+      db.from('quiz_attempts')
         .select('quiz_id')
         .then(async ({ data }) => {
           const attemptCounts = {};
@@ -239,7 +239,7 @@ router.get('/content', requireAdminAuth, async (req, res) => {
             .map(([id]) => id);
           
           if (topQuizIds.length > 0) {
-            const { data: quizzes } = await supabase
+            const { data: quizzes } = await db
               .from('quizzes')
               .select('id, title')
               .in('id', topQuizIds);
@@ -259,7 +259,7 @@ router.get('/content', requireAdminAuth, async (req, res) => {
         }),
       
       // Most active content creators
-      supabase.from('quizzes')
+      db.from('quizzes')
         .select('user_id')
         .then(async ({ data }) => {
           const contentCounts = {};
@@ -273,7 +273,7 @@ router.get('/content', requireAdminAuth, async (req, res) => {
             .map(([id]) => id);
           
           if (topUserIds.length > 0) {
-            const { data: users } = await supabase
+            const { data: users } = await db
               .from('profiles')
               .select('id, email, name')
               .in('id', topUserIds);
@@ -322,7 +322,7 @@ router.get('/content', requireAdminAuth, async (req, res) => {
 // Get system health statistics
 router.get('/health', requireAdminAuth, async (req, res) => {
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Get error logs (if we have an errors table)
     // For now, we'll return basic health metrics
@@ -331,8 +331,8 @@ router.get('/health', requireAdminAuth, async (req, res) => {
       { count: totalUsers },
       { data: recentRequests }
     ] = await Promise.all([
-      supabase.from('profiles').select('*', { count: 'exact', head: true }),
-      supabase.from('profiles')
+      db.from('profiles').select('*', { count: 'exact', head: true }),
+      db.from('profiles')
         .select('last_request_date')
         .not('last_request_date', 'is', null)
         .order('last_request_date', { ascending: false })

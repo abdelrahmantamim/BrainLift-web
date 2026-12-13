@@ -224,10 +224,7 @@ export const getSecretsManager = () => {
 // Environment variable validation
 export const validateEnvironmentSecrets = () => {
   const requiredSecrets = [
-    'JWT_SECRET',
-    'BETTER_AUTH_SECRET',
-    'SUPABASE_ANON_KEY',
-    'SUPABASE_SERVICE_ROLE_KEY'
+    'BETTER_AUTH_SECRET'
   ];
   
   const warnings = [];

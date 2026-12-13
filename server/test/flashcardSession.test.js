@@ -1,37 +1,61 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import express from 'express';
 import request from 'supertest';
-import { readFile } from 'node:fs/promises';
-import pg from 'pg';
-import { ensureTestDatabaseRoles } from './helpers/databaseRoles.js';
 
-const results = new Map();
-const updates = [];
-const rpcResults = [];
+// --- Database stand-in ---------------------------------------------------
+// The session service talks plain SQL. Each test says what a statement
+// answers by matching on its text; every statement is recorded in `sql.calls`.
+const sql = vi.hoisted(() => ({ calls: [], handlers: [] }));
+function on(pattern, handler) { sql.handlers.unshift([pattern, handler]); }
+async function runSql(text, params) {
+  sql.calls.push({ text, params });
+  for (const [pattern, handler] of sql.handlers) {
+    if (pattern.test(text)) return handler(params, text);
+  }
+  return { rows: [], rowCount: 0 };
+}
+const callsTo = (pattern) => sql.calls.filter((call) => pattern.test(call.text));
+
+const REPLAY = /FROM user_study_sessions/;
+const DECK = /FROM flashcard_decks/;
+const CARDS = /FROM flashcards WHERE deck_id/;
+const COMPLETE = /complete_flashcard_session\(/;
+
+class FakeUnavailable extends Error {
+  constructor() { super('unavailable'); this.code = 'SERVICE_UNAVAILABLE'; this.retryable = true; }
+}
+
+vi.mock('../db/index.js', () => ({
+  query: (text, params) => runSql(text, params),
+  withTransaction: (fn) => fn({ query: (text, params) => runSql(text, params) }),
+  isTransientDbError: (error) => error instanceof FakeUnavailable,
+}));
+
+const deckLookups = [];
+const db = {
+  from: vi.fn((table) => {
+    const chain = {};
+    for (const method of ['select', 'eq', 'in', 'single']) chain[method] = vi.fn(() => chain);
+    chain.then = (resolve) => resolve(table === 'flashcard_decks' ? (deckLookups.shift() ?? { data: null, error: null }) : { data: null, error: null });
+    return chain;
+  }),
+};
 const checkAndUnlockAchievements = vi.fn();
-function nextResult(table) {
-  const queue = results.get(table) || [];
-  return queue.length > 1 ? queue.shift() : (queue[0] || { data: null, error: null });
-}
-function chainFor(table) {
-  const chain = {};
-  for (const method of ['select', 'eq', 'in', 'contains']) chain[method] = vi.fn(() => chain);
-  chain.update = vi.fn(payload => { updates.push({ table, payload }); return chain; });
-  chain.single = vi.fn(() => chain);
-  chain.maybeSingle = vi.fn(() => chain);
-  chain.then = resolve => resolve(nextResult(table));
-  return chain;
-}
-const rpc = vi.fn(async () => rpcResults.length > 1 ? rpcResults.shift() : (rpcResults[0] || { data: [{ duplicate: false, session_id: 'session-1', points_earned: 5 }], error: null }));
-const supabase = { from: vi.fn(table => chainFor(table)), rpc };
-const trackUserActivity = vi.fn();
-vi.mock('../config/services.config.js', () => ({ getSupabase: () => supabase, getOpenAI: () => ({}), getGenAI: () => ({}) }));
-vi.mock('../routes/stats.routes.js', () => ({ trackUserActivity }));
+vi.mock('../config/services.config.js', () => ({ getDb: () => db, getOpenAI: () => ({}), getGenAI: () => ({}) }));
 vi.mock('../services/activityTracking.service.js', () => ({ default: { checkAndUnlockAchievements } }));
+vi.mock('../middleware/cache.middleware.js', () => ({ clearDashboardCache: vi.fn(async () => true) }));
+vi.mock('../middleware/subscriptionLimits.middleware.js', () => ({ checkSubscriptionLimit: () => (_req, _res, next) => next() }));
 vi.mock('../middleware/auth.middleware.js', () => ({ authMiddleware: (_req, _res, next) => next(), requireAuth: (_req, _res, next) => next() }));
 const { default: router } = await import('../routes/flashcards.routes.js');
+const { completeFlashcardSession } = await import('../services/flashcardSession.service.js');
 
-function app(userId = 'owner-1') {
+const OWNER = '00000000-0000-4000-8000-000000000001';
+const DECK_ID = '10000000-0000-4000-8000-000000000001';
+const CARD_1 = '20000000-0000-4000-8000-000000000001';
+const CARD_2 = '20000000-0000-4000-8000-000000000002';
+const SESSION = '30000000-0000-4000-8000-000000000001';
+
+function app(userId = OWNER) {
   const instance = express();
   instance.use(express.json());
   instance.use((req, _res, next) => { req.userId = userId; next(); });
@@ -39,161 +63,208 @@ function app(userId = 'owner-1') {
   return instance;
 }
 const payload = {
-  completionId: 'completion-1', deckId: 'deck-1', cardsReviewed: ['card-1'], correctAnswers: 1,
-  startTime: '2026-09-15T12:00:00.000Z', endTime: '2026-09-15T12:01:00.000Z', sessionData: { 'card-1': 'easy' },
+  completionId: 'completion-1', deckId: DECK_ID, cardsReviewed: [CARD_1], correctAnswers: 1,
+  startTime: '2026-09-15T12:00:00.000Z', endTime: '2026-09-15T12:01:00.000Z', sessionData: { [CARD_1]: 'easy' },
 };
+const complete = (body = payload, userId = OWNER) => request(app(userId)).post('/flashcards/session/complete').send(body);
+
+/** A deck owned by OWNER that holds `cards`, and a completion function that succeeds. */
+function ownedDeck(cards = [CARD_1]) {
+  on(DECK, ([, userId]) => ({ rows: userId === OWNER ? [{ id: DECK_ID, name: 'Deck' }] : [] }));
+  on(CARDS, ([, ids]) => ({ rows: ids.filter((id) => cards.includes(id)).map((id) => ({ id })) }));
+  on(COMPLETE, () => ({ rows: [{ duplicate: false, session_id: SESSION, points_earned: 5 }] }));
+}
 
 beforeEach(() => {
-  results.clear(); updates.length = 0; vi.clearAllMocks();
-  rpcResults.length = 0;
-  trackUserActivity.mockResolvedValue(undefined);
+  sql.calls.length = 0; sql.handlers.length = 0; deckLookups.length = 0;
+  vi.clearAllMocks();
   checkAndUnlockAchievements.mockResolvedValue(undefined);
 });
 
 describe('flashcard session lifecycle', () => {
-  it('starts without awarding completed activity', async () => {
-    results.set('flashcard_decks', [{ data: { id: 'deck-1' }, error: null }]);
-    const response = await request(app()).post('/flashcards/session/start').send({ deckId: 'deck-1', deckName: 'Deck' });
+  it('starts without recording completed activity', async () => {
+    deckLookups.push({ data: { id: DECK_ID }, error: null });
+    const response = await request(app()).post('/flashcards/session/start').send({ deckId: DECK_ID, deckName: 'Deck' });
     expect(response.status).toBe(200);
-    expect(trackUserActivity).not.toHaveBeenCalled();
+    expect(callsTo(COMPLETE)).toHaveLength(0);
   });
 
   it('rejects no-work and unowned completions', async () => {
-    const empty = await request(app()).post('/flashcards/session/complete').send({ ...payload, cardsReviewed: [], correctAnswers: 0 });
+    ownedDeck();
+    const empty = await complete({ ...payload, cardsReviewed: [], correctAnswers: 0 });
     expect(empty.status).toBe(400);
-    results.set('flashcard_decks', [{ data: null, error: { message: 'not found' } }]);
-    const unowned = await request(app('other-user')).post('/flashcards/session/complete').send(payload);
+    expect(empty.body.error.code).toBe('INVALID_FLASHCARD_COMPLETION');
+
+    const unowned = await complete(payload, '00000000-0000-4000-8000-0000000000ff');
     expect(unowned.status).toBe(404);
-    expect(trackUserActivity).not.toHaveBeenCalled();
+    expect(unowned.body.error.code).toBe('DECK_NOT_FOUND');
+    // The deck lookup is filtered by the signed-in user.
+    expect(callsTo(DECK)[0].text).toMatch(/user_id = \$2/);
+    expect(callsTo(COMPLETE)).toHaveLength(0);
   });
 
-  it('validates reviewed cards belong to the owned deck', async () => {
-    results.set('flashcard_decks', [{ data: { name: 'Deck' }, error: null }]);
-    results.set('flashcards', [{ data: [], error: null }]);
-    const response = await request(app()).post('/flashcards/session/complete').send(payload);
+  it.each([
+    ['more correct answers than cards', { correctAnswers: 2 }],
+    ['a negative count', { correctAnswers: -1 }],
+    ['an end before the start', { endTime: '2026-09-15T11:00:00.000Z' }],
+    ['an unreadable date', { startTime: 'yesterday-ish' }],
+    ['an oversized completion id', { completionId: 'x'.repeat(121) }],
+    ['card ids that are not text', { cardsReviewed: [42] }],
+  ])('rejects %s', async (_name, change) => {
+    ownedDeck();
+    const response = await complete({ ...payload, ...change });
     expect(response.status).toBe(400);
-    expect(trackUserActivity).not.toHaveBeenCalled();
+    expect(sql.calls).toHaveLength(0);
   });
 
-  it('awards one valid completion and treats a sequential retry as duplicate', async () => {
-    results.set('flashcard_decks', [{ data: { name: 'Deck' }, error: null }]);
-    results.set('flashcards', [{ data: [{ id: 'card-1' }], error: null }]);
-    rpcResults.push({ data: [{ duplicate: false, session_id: 'session-1' }], error: null }, { data: [{ duplicate: true, session_id: 'session-1' }], error: null });
-    const first = await request(app()).post('/flashcards/session/complete').send(payload);
+  it('refuses a completion when none of the reviewed cards is in the deck', async () => {
+    ownedDeck([]);
+    const response = await complete();
+    expect(response.status).toBe(400);
+    expect(response.body.error.code).toBe('CARDS_NOT_IN_DECK');
+    expect(callsTo(COMPLETE)).toHaveLength(0);
+  });
+
+  it('counts the cards that still exist when some were deleted on another device', async () => {
+    ownedDeck([CARD_1]);
+    const response = await complete({ ...payload, cardsReviewed: [CARD_1, CARD_2, 'not-a-card-id'], correctAnswers: 3 });
+    expect(response.status).toBe(200);
+    expect(response.body.session).toMatchObject({ totalCards: 1, correctAnswers: 1, score: 100 });
+    const [, , cardIds, correct] = callsTo(COMPLETE)[0].params;
+    expect(cardIds).toEqual([CARD_1]);
+    expect(correct).toBe(1);
+  });
+
+  it('counts a card reviewed twice in one session once', async () => {
+    ownedDeck([CARD_1, CARD_2]);
+    const response = await complete({ ...payload, cardsReviewed: [CARD_1, CARD_2, CARD_1], correctAnswers: 2 });
+    expect(response.status).toBe(200);
+    expect(callsTo(COMPLETE)[0].params[2]).toEqual([CARD_1, CARD_2]);
+  });
+
+  it('records one valid completion and answers a retry as a duplicate without recording again', async () => {
+    ownedDeck();
+    const first = await complete();
     expect(first.status).toBe(200);
-    const retry = await request(app()).post('/flashcards/session/complete').send(payload);
-    expect(retry.body).toMatchObject({ success: true, duplicate: true });
-    expect(rpc).toHaveBeenCalledTimes(2);
+    expect(first.body).toMatchObject({ success: true, session: { deckId: DECK_ID, totalCards: 1, score: 100, duration: 1, pointsEarned: 5 } });
+
+    on(REPLAY, ([, completionId]) => ({ rows: completionId === 'completion-1' ? [{ id: SESSION }] : [] }));
+    const retry = await complete();
+    expect(retry.body).toEqual({ success: true, duplicate: true });
+    expect(callsTo(COMPLETE)).toHaveLength(1);
     expect(checkAndUnlockAchievements).toHaveBeenCalledTimes(1);
   });
 
-  it('accepts a legacy completion without an explicit completion id', async () => {
-    results.set('flashcard_decks', [{ data: { name: 'Deck' }, error: null }]);
-    results.set('flashcards', [{ data: [{ id: 'card-1' }], error: null }]);
-    results.set('user_study_sessions', [{ data: null, error: null }]);
-    const { completionId: _omitted, ...legacy } = payload;
-    const response = await request(app()).post('/flashcards/session/complete').send(legacy);
-    expect(response.status).toBe(200);
-    expect(rpc).toHaveBeenCalledWith('complete_flashcard_session', expect.objectContaining({ p_completion_id: expect.any(String) }));
+  it('answers a replay as a duplicate even after the deck was deleted', async () => {
+    on(REPLAY, () => ({ rows: [{ id: SESSION }] }));
+    const response = await complete();
+    expect(response.body).toEqual({ success: true, duplicate: true });
+    expect(callsTo(DECK)).toHaveLength(0);
   });
 
-  it('returns retryable 503 after a transaction failure and accepts the same completion on retry', async () => {
-    results.set('flashcard_decks', [{ data: { name: 'Deck' }, error: null }]);
-    results.set('flashcards', [{ data: [{ id: 'card-1' }], error: null }]);
-    results.set('user_study_sessions', [{ data: null, error: null }]);
-    rpcResults.push({ data: null, error: { message: 'database offline' } }, { data: [{ duplicate: false, session_id: 'session-2' }], error: null });
-    const failed = await request(app()).post('/flashcards/session/complete').send(payload);
+  it('reports the duplicate the SQL function finds when two requests race', async () => {
+    ownedDeck();
+    on(COMPLETE, () => ({ rows: [{ duplicate: true, session_id: SESSION, points_earned: 0 }] }));
+    const response = await complete();
+    expect(response.body).toEqual({ success: true, duplicate: true });
+    expect(checkAndUnlockAchievements).not.toHaveBeenCalled();
+  });
+
+  it('accepts a legacy completion without an explicit completion id and derives a stable one', async () => {
+    ownedDeck();
+    const { completionId: _omitted, ...legacy } = payload;
+    expect((await complete(legacy)).status).toBe(200);
+    expect((await complete(legacy)).status).toBe(200);
+    const [first, second] = callsTo(COMPLETE).map((call) => call.params[6]);
+    expect(first).toMatch(/^[0-9a-f]{64}$/);
+    expect(second).toBe(first);
+  });
+
+  it('accepts `cardIds` as the name of the reviewed cards', async () => {
+    ownedDeck();
+    const { cardsReviewed, ...rest } = payload;
+    const response = await complete({ ...rest, cardIds: cardsReviewed });
+    expect(response.status).toBe(200);
+  });
+
+  it('retries once when a card disappears between the check and the write', async () => {
+    ownedDeck([CARD_1, CARD_2]);
+    let attempts = 0;
+    on(CARDS, ([, ids]) => ({ rows: (attempts === 0 ? ids : [CARD_1]).map((id) => ({ id })) }));
+    on(COMPLETE, () => {
+      attempts += 1;
+      if (attempts === 1) throw Object.assign(new Error('reviewed cards do not belong to deck'), { code: '22023' });
+      return { rows: [{ duplicate: false, session_id: SESSION, points_earned: 5 }] };
+    });
+    const response = await complete({ ...payload, cardsReviewed: [CARD_1, CARD_2], correctAnswers: 2 });
+    expect(response.status).toBe(200);
+    expect(response.body.session).toMatchObject({ totalCards: 1, correctAnswers: 1 });
+    expect(callsTo(COMPLETE)).toHaveLength(2);
+  });
+
+  it('returns retryable 503 after a write failure and accepts the same completion on retry', async () => {
+    ownedDeck();
+    let attempts = 0;
+    on(COMPLETE, () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('deadlock detected');
+      return { rows: [{ duplicate: false, session_id: SESSION, points_earned: 5 }] };
+    });
+    const failed = await complete();
     expect(failed.status).toBe(503);
     expect(failed.body.error.code).toBe('SESSION_TRACKING_FAILED');
-    const retry = await request(app()).post('/flashcards/session/complete').send(payload);
+    const retry = await complete();
     expect(retry.status).toBe(200);
     expect(retry.body.success).toBe(true);
-    expect(rpc).toHaveBeenCalledTimes(2);
     expect(checkAndUnlockAchievements).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps a committed completion successful when optional achievement refresh fails', async () => {
-    results.set('flashcard_decks', [{ data: { name: 'Deck' }, error: null }]);
-    results.set('flashcards', [{ data: [{ id: 'card-1' }], error: null }]);
-    rpcResults.push({ data: [{ duplicate: false, session_id: 'session-3' }], error: null });
+  it('answers 503 with Retry-After, not an auth or not-found error, when the database is unreachable', async () => {
+    on(REPLAY, () => { throw new FakeUnavailable(); });
+    const response = await complete();
+    expect(response.status).toBe(503);
+    expect(response.headers['retry-after']).toBe('5');
+    expect(response.body.error).toMatchObject({ code: 'SERVICE_UNAVAILABLE', retryable: true });
+  });
+
+  it('keeps a committed completion successful when the badge refresh fails', async () => {
+    ownedDeck();
     checkAndUnlockAchievements.mockRejectedValueOnce(new Error('badge refresh unavailable'));
-    const response = await request(app()).post('/flashcards/session/complete').send(payload);
+    const response = await complete();
     expect(response.status).toBe(200);
     expect(response.body.success).toBe(true);
     expect(checkAndUnlockAchievements).toHaveBeenCalledTimes(1);
   });
 
-  it('rejects an empty RPC result and does not run optional effects', async () => {
-    results.set('flashcard_decks', [{ data: { name: 'Deck' }, error: null }]);
-    results.set('flashcards', [{ data: [{ id: 'card-1' }], error: null }]);
-    rpcResults.push({ data: [], error: null });
-    const response = await request(app()).post('/flashcards/session/complete').send(payload);
+  it('treats an empty result from the SQL function as a failure and runs no follow-up work', async () => {
+    ownedDeck();
+    on(COMPLETE, () => ({ rows: [] }));
+    const response = await complete();
     expect(response.status).toBe(503);
     expect(response.body.error.code).toBe('SESSION_TRACKING_FAILED');
     expect(checkAndUnlockAchievements).not.toHaveBeenCalled();
   });
-
 });
 
-describe.skipIf(!process.env.FEATURE_USAGE_TEST_DATABASE_URL)('flashcard completion database idempotency', () => {
-  it('commits essential effects once and rolls all of them back when XP fails', async () => {
-    const databaseUrl = new URL(process.env.FEATURE_USAGE_TEST_DATABASE_URL);
-    if (databaseUrl.pathname !== '/brainlift_usage_test' || databaseUrl.port !== '55437') {
-      throw new Error('Flashcard idempotency integration test requires brainlift_usage_test on port 55437');
-    }
+describe('completeFlashcardSession (as the sync engine calls it)', () => {
+  const input = {
+    userId: OWNER, completionId: '40000000-0000-4000-8000-000000000001', deckId: DECK_ID, cardIds: [CARD_1],
+    correctAnswers: 1, startTime: payload.startTime, endTime: payload.endTime,
+  };
 
-    const admin = new pg.Client({ connectionString: databaseUrl.toString() });
-    const first = new pg.Client({ connectionString: databaseUrl.toString() });
-    const second = new pg.Client({ connectionString: databaseUrl.toString() });
-    await Promise.all([admin.connect(), first.connect(), second.connect()]);
-    try {
-      await ensureTestDatabaseRoles(admin);
-      await admin.query(`DROP TABLE IF EXISTS user_recent_activities,user_daily_goals,user_study_sessions,flashcards,flashcard_decks,xp_awards,xp_fault CASCADE;
-        CREATE TABLE flashcard_decks(id uuid PRIMARY KEY,user_id uuid NOT NULL,name text,last_reviewed timestamptz);
-        CREATE TABLE flashcards(id uuid PRIMARY KEY,deck_id uuid NOT NULL REFERENCES flashcard_decks(id));
-        CREATE TABLE user_study_sessions(id uuid DEFAULT gen_random_uuid() PRIMARY KEY,user_id uuid NOT NULL,session_type text NOT NULL,content_id uuid,content_title text,start_time timestamptz DEFAULT now(),end_time timestamptz,duration_minutes integer,score numeric(5,2),questions_answered integer,correct_answers integer,metadata jsonb DEFAULT '{}',created_at timestamptz DEFAULT now());
-        CREATE TABLE user_recent_activities(id uuid DEFAULT gen_random_uuid() PRIMARY KEY,user_id uuid NOT NULL,activity_type text NOT NULL,title text NOT NULL,description text,icon text,metadata jsonb DEFAULT '{}',points_earned integer DEFAULT 0,created_at timestamptz DEFAULT now());
-        CREATE TABLE user_daily_goals(id uuid DEFAULT gen_random_uuid() PRIMARY KEY,user_id uuid NOT NULL,goal_date date NOT NULL,quiz_goal integer DEFAULT 1,flashcard_goal integer DEFAULT 10,chat_goal integer DEFAULT 1,file_goal integer DEFAULT 1,study_time_goal integer DEFAULT 30,quiz_completed integer DEFAULT 0,flashcards_reviewed integer DEFAULT 0,chat_sessions integer DEFAULT 0,files_uploaded integer DEFAULT 0,study_time_minutes integer DEFAULT 0,is_completed boolean DEFAULT false,created_at timestamptz DEFAULT now(),updated_at timestamptz DEFAULT now(),UNIQUE(user_id,goal_date));
-        CREATE TABLE xp_awards(id bigserial PRIMARY KEY,user_id uuid,amount integer,source_id uuid);
-        CREATE TABLE xp_fault(should_fail boolean); INSERT INTO xp_fault VALUES(false);
-        DROP FUNCTION IF EXISTS update_user_daily_stats(uuid);
-        DROP FUNCTION IF EXISTS award_xp(uuid,integer,text,text,uuid,jsonb);
-        CREATE OR REPLACE FUNCTION award_xp(p_user_id uuid,p_amount integer,p_reason text,p_source_type text,p_source_id text,p_metadata jsonb) RETURNS void LANGUAGE plpgsql AS $$ BEGIN IF (SELECT should_fail FROM xp_fault) THEN RAISE EXCEPTION 'injected XP failure'; END IF; INSERT INTO xp_awards(user_id,amount,source_id) VALUES(p_user_id,p_amount,p_source_id::uuid); END $$;`);
-      await admin.query(await readFile(new URL('../migrations/20260915_flashcard_completion_idempotency.sql', import.meta.url), 'utf8'));
-      const owner = '00000000-0000-4000-8000-000000000001';
-      const deck='10000000-0000-4000-8000-000000000001', card='20000000-0000-4000-8000-000000000001';
-      await admin.query('INSERT INTO flashcard_decks(id,user_id,name) VALUES($1,$2,$3)',[deck,owner,'Deck']);
-      await admin.query('INSERT INTO flashcards(id,deck_id) VALUES($1,$2)',[card,deck]);
-      const complete=(client,id)=>client.query("SELECT * FROM complete_flashcard_session($1,$2,$3,1,'2026-09-15T12:00:00Z','2026-09-15T12:01:00Z',$4,'{}')",[owner,deck,[card],id]);
-      // Reproduce the deployed schema: no optional stats RPC, text XP source ID.
-      await expect(complete(admin,'before-repair')).rejects.toThrow(/update_user_daily_stats/);
-      expect((await admin.query('SELECT count(*)::int n FROM user_study_sessions')).rows[0].n).toBe(0);
-      const repair = await readFile(new URL('../migrations/20260916051939_repair_flashcard_completion_dependencies.sql', import.meta.url), 'utf8');
-      await admin.query(repair);
-      await admin.query(repair); // repair is safe to rerun
-      const permissions = await admin.query(`SELECT
-        has_function_privilege('anon','complete_flashcard_session(uuid,uuid,uuid[],integer,timestamptz,timestamptz,text,jsonb)','EXECUTE') AS anon,
-        has_function_privilege('authenticated','complete_flashcard_session(uuid,uuid,uuid[],integer,timestamptz,timestamptz,text,jsonb)','EXECUTE') AS authenticated,
-        has_function_privilege('service_role','complete_flashcard_session(uuid,uuid,uuid[],integer,timestamptz,timestamptz,text,jsonb)','EXECUTE') AS service_role`);
-      expect(permissions.rows[0]).toEqual({ anon: false, authenticated: false, service_role: true });
-      const attempts=await Promise.all([complete(first,'same-completion'),complete(second,'same-completion')]);
-      expect(attempts.filter(result=>result.rows[0].duplicate===false)).toHaveLength(1);
-      expect(attempts.filter(result=>result.rows[0].duplicate===true)).toHaveLength(1);
-      expect((await admin.query('SELECT count(*)::int n FROM user_study_sessions')).rows[0].n).toBe(1);
-      expect((await admin.query('SELECT count(*)::int n FROM user_recent_activities')).rows[0].n).toBe(1);
-      expect((await admin.query('SELECT flashcards_reviewed FROM user_daily_goals')).rows[0].flashcards_reviewed).toBe(1);
-      expect((await admin.query('SELECT count(*)::int n FROM xp_awards')).rows[0].n).toBe(1);
-      expect((await admin.query('SELECT last_reviewed IS NOT NULL reviewed FROM flashcard_decks')).rows[0].reviewed).toBe(true);
+  it('returns { duplicate: false, session } the first time and { duplicate: true } afterwards', async () => {
+    ownedDeck();
+    const first = await completeFlashcardSession(input);
+    expect(first).toMatchObject({ duplicate: false, session: { id: SESSION, deckId: DECK_ID, totalCards: 1, pointsEarned: 5, skippedCards: 0 } });
+    on(REPLAY, () => ({ rows: [{ id: SESSION }] }));
+    const second = await completeFlashcardSession(input);
+    expect(second).toMatchObject({ duplicate: true, session: { id: SESSION } });
+  });
 
-      await admin.query('UPDATE xp_fault SET should_fail=true; UPDATE flashcard_decks SET last_reviewed=NULL');
-      await expect(complete(admin,'failed-completion')).rejects.toThrow(/injected XP failure/);
-      expect((await admin.query('SELECT count(*)::int n FROM user_study_sessions')).rows[0].n).toBe(1);
-      expect((await admin.query('SELECT count(*)::int n FROM user_recent_activities')).rows[0].n).toBe(1);
-      expect((await admin.query('SELECT flashcards_reviewed FROM user_daily_goals')).rows[0].flashcards_reviewed).toBe(1);
-      expect((await admin.query('SELECT count(*)::int n FROM xp_awards')).rows[0].n).toBe(1);
-      expect((await admin.query('SELECT last_reviewed IS NULL untouched FROM flashcard_decks')).rows[0].untouched).toBe(true);
-    } finally {
-      await Promise.all([admin.end(), first.end(), second.end()]);
-    }
+  it('throws an error that says whether retrying can help', async () => {
+    ownedDeck();
+    await expect(completeFlashcardSession({ ...input, deckId: 'not-a-deck' })).rejects.toMatchObject({ name: 'StudyError', status: 404, code: 'DECK_NOT_FOUND' });
+    await expect(completeFlashcardSession({ ...input, cardIds: [] })).rejects.toMatchObject({ status: 400, code: 'INVALID_FLASHCARD_COMPLETION' });
+    await expect(completeFlashcardSession({ ...input, cardIds: [CARD_2] })).rejects.toMatchObject({ status: 400, code: 'CARDS_NOT_IN_DECK' });
   });
 });

@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import React, { useEffect, useState } from 'react';
+import { Link, useLocation } from 'react-router-dom';
 import { Loader2, Lock, ArrowRight } from 'lucide-react';
 import { BrainLifting } from '@/components/common/BrainLifting';
 import { useAuthStore } from '@/store/authStore';
@@ -8,6 +8,8 @@ import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { useFeatureFlags } from '@/hooks/useFeatureFlags';
 import { AuthLayout } from '@/components/auth/AuthLayout';
+import { OAuthButtons } from '@/components/auth/OAuthButtons';
+import { SignedInRedirect } from '@/components/auth/SignedInRedirect';
 
 const loginSchema = z.object({
   email: z.string().email('Invalid email address'),
@@ -17,9 +19,13 @@ const loginSchema = z.object({
 type LoginFormData = z.infer<typeof loginSchema>;
 
 export const LoginPage: React.FC = () => {
-  const navigate = useNavigate();
+  const location = useLocation();
   const login = useAuthStore((state) => state.login);
+  const isAuthenticated = useAuthStore((state) => state.isAuthenticated);
+  const clearSignOutReason = useAuthStore((state) => state.clearSignOutReason);
   const [isLoading, setIsLoading] = useState(false);
+  // The page the visitor asked for before being sent here (see ProtectedRoute).
+  const from = (location.state as { from?: string } | null)?.from ?? null;
   const { isWebLoginEnabled, isLoading: isCheckingFlags } = useFeatureFlags();
 
   const {
@@ -30,17 +36,29 @@ export const LoginPage: React.FC = () => {
     resolver: zodResolver(loginSchema),
   });
 
+  // Arriving here closes the previous sign-out: from now on a protected
+  // page that redirects to sign-in is remembered again.
+  useEffect(() => {
+    clearSignOutReason();
+  }, [clearSignOutReason]);
+
   const onSubmit = async (data: LoginFormData) => {
     setIsLoading(true);
     try {
+      // On success the store flips to signed-in and the redirect below takes over.
       await login(data);
-      navigate('/dashboard');
     } catch {
       // Error is handled by the store with toast
     } finally {
       setIsLoading(false);
     }
   };
+
+  // Signed in already (or just now, by any method): go to the page that was
+  // asked for, or the dashboard.
+  if (isAuthenticated) {
+    return <SignedInRedirect />;
+  }
 
   if (isCheckingFlags) {
     return (
@@ -53,7 +71,7 @@ export const LoginPage: React.FC = () => {
   if (!isWebLoginEnabled) {
     return (
       <AuthLayout>
-        <div className="glass-auth p-8 text-center">
+        <div className="glass-auth p-5 sm:p-8 text-center">
           <div className="flex flex-col items-center mb-6">
             <div className="w-16 h-16 rounded-full bg-pg-navy border-3 border-pg-navy flex items-center justify-center mb-4">
               <Lock className="w-8 h-8 text-white" />
@@ -73,13 +91,13 @@ export const LoginPage: React.FC = () => {
 
   return (
     <AuthLayout>
-      <div className="glass-auth p-8">
+      <div className="glass-auth p-5 sm:p-8">
         <div className="text-center mb-8">
           <h1 className="font-heading text-3xl text-pg-navy mb-2">Welcome Back!</h1>
           <p className="text-pg-text-secondary">Sign in to continue your learning adventure</p>
         </div>
 
-        <form onSubmit={handleSubmit(onSubmit)} className="space-y-5">
+        <form onSubmit={handleSubmit(onSubmit)} className="space-y-5" data-testid="login-form" noValidate>
           <div>
             <label htmlFor="email" className="block text-sm font-semibold text-pg-text mb-1.5">
               Email
@@ -88,7 +106,11 @@ export const LoginPage: React.FC = () => {
               {...register('email')}
               type="email"
               id="email"
-              className="w-full input-auth"
+              autoComplete="email"
+              inputMode="email"
+              data-testid="login-email"
+              aria-invalid={errors.email ? true : undefined}
+              className="block w-full min-w-0 input-auth"
               placeholder="you@example.com"
             />
             {errors.email && (
@@ -104,7 +126,10 @@ export const LoginPage: React.FC = () => {
               {...register('password')}
               type="password"
               id="password"
-              className="w-full input-auth"
+              autoComplete="current-password"
+              data-testid="login-password"
+              aria-invalid={errors.password ? true : undefined}
+              className="block w-full min-w-0 input-auth"
               placeholder="Enter your password"
             />
             {errors.password && (
@@ -112,7 +137,7 @@ export const LoginPage: React.FC = () => {
             )}
           </div>
 
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
             <label className="flex items-center cursor-pointer">
               <input
                 type="checkbox"
@@ -128,6 +153,7 @@ export const LoginPage: React.FC = () => {
           <button
             type="submit"
             disabled={isLoading}
+            data-testid="login-submit"
             className="w-full btn-gradient py-3.5 text-base flex items-center justify-center gap-2 cursor-pointer"
           >
             {isLoading ? (
@@ -144,10 +170,12 @@ export const LoginPage: React.FC = () => {
           </button>
         </form>
 
+        <OAuthButtons next={from} />
+
         <div className="mt-6 text-center">
           <p className="text-sm text-pg-text-secondary">
             Don't have an account?{' '}
-            <Link to="/auth/register" className="link-auth">
+            <Link to="/auth/register" state={location.state} className="link-auth">
               Sign up
             </Link>
           </p>

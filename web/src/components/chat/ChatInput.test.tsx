@@ -98,6 +98,49 @@ describe('ChatInput', () => {
     expect(screen.getByTestId('loader-icon')).toBeInTheDocument();
   });
 
+  it('lets the parent own the text, so it can be kept as a draft', async () => {
+    const user = userEvent.setup();
+    const onValueChange = vi.fn();
+    const { rerender } = render(
+      <ChatInput onSendMessage={mockOnSendMessage} value="half a thou" onValueChange={onValueChange} />
+    );
+
+    const input = screen.getByPlaceholderText('Type your message...');
+    expect(input).toHaveValue('half a thou');
+
+    await user.type(input, 'g');
+    expect(onValueChange).toHaveBeenLastCalledWith('half a thoug');
+    // Controlled: nothing changes until the parent passes the new value back.
+    expect(input).toHaveValue('half a thou');
+
+    rerender(<ChatInput onSendMessage={mockOnSendMessage} value="half a thought" onValueChange={onValueChange} />);
+    await user.click(screen.getByTitle('Send message'));
+
+    expect(mockOnSendMessage).toHaveBeenCalledWith('half a thought');
+    expect(onValueChange).toHaveBeenLastCalledWith('');
+  });
+
+  it('keeps the typed text and refuses to send while disabled, showing the notice', async () => {
+    const user = userEvent.setup();
+    render(
+      <ChatInput
+        onSendMessage={mockOnSendMessage}
+        value="written before the connection dropped"
+        onValueChange={vi.fn()}
+        disabled
+        notice={<p>The Tutor needs a connection.</p>}
+      />
+    );
+
+    expect(screen.getByText('The Tutor needs a connection.')).toBeInTheDocument();
+    expect(screen.getByTestId('tutor-input')).toBeDisabled();
+    expect(screen.getByTestId('tutor-input')).toHaveValue('written before the connection dropped');
+    expect(screen.getByTestId('tutor-send')).toBeDisabled();
+
+    await user.click(screen.getByTestId('tutor-send'));
+    expect(mockOnSendMessage).not.toHaveBeenCalled();
+  });
+
   it('auto-resizes textarea as content grows', async () => {
     const user = userEvent.setup();
     render(<ChatInput onSendMessage={mockOnSendMessage} />);

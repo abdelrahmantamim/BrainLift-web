@@ -3,6 +3,9 @@ import { GoogleGenerativeAI } from '@google/generative-ai';
 import { initializeDatabase, getDatabase } from './database.config.js';
 import https from 'https';
 import fetch from 'node-fetch';
+import { AiUnavailableError, isAiConfigured, requireAiConfigured } from './aiAvailability.js';
+
+export { AiUnavailableError, isAiConfigured, requireAiConfigured };
 
 let openai;
 let genAI;
@@ -17,31 +20,54 @@ const httpsAgent = new https.Agent({
   scheduling: 'lifo' // Last-in-first-out scheduling
 });
 
-export function initializeServices() {
-  // Initialize OpenAI with optimized settings
-  openai = new OpenAI({
-    apiKey: process.env.OPENAI_API_KEY,
-    timeout: 30000, // 30 second timeout
-    maxRetries: 1, // Reduce retries for faster failures
-    httpAgent: httpsAgent,
-    dangerouslyAllowBrowser: false,
-    defaultHeaders: {
-      'Connection': 'keep-alive',
-      'Accept-Encoding': 'gzip, deflate, br' // Enable compression
+/**
+ * Stand-in for a provider client when its API key is missing. The server must
+ * start without AI keys (everything that is not AI keeps working); any actual
+ * call through the stand-in rejects with AiUnavailableError (HTTP 503).
+ */
+function unconfiguredClient(provider) {
+  const handler = {
+    get(_target, property) {
+      if (property === 'then') return undefined; // never look like a promise
+      if (property === 'isConfigured') return false;
+      return stub;
     },
-    // Use custom fetch with connection reuse
-    fetch: fetch
-  });
+    apply() {
+      return Promise.reject(new AiUnavailableError(provider));
+    },
+  };
+  const stub = new Proxy(function unconfigured() {}, handler);
+  return stub;
+}
 
-  // Pre-warm the connection by making a minimal request
+export function initializeServices() {
   if (process.env.OPENAI_API_KEY) {
+    // Initialize OpenAI with optimized settings
+    openai = new OpenAI({
+      apiKey: process.env.OPENAI_API_KEY,
+      timeout: 30000, // 30 second timeout
+      maxRetries: 1, // Reduce retries for faster failures
+      httpAgent: httpsAgent,
+      dangerouslyAllowBrowser: false,
+      defaultHeaders: {
+        'Connection': 'keep-alive',
+        'Accept-Encoding': 'gzip, deflate, br' // Enable compression
+      },
+      // Use custom fetch with connection reuse
+      fetch: fetch
+    });
+
+    // Pre-warm the connection by making a minimal request
     console.log('[OpenAI] Pre-warming connection...');
     openai.models.list({ limit: 1 }).catch(err => {
       console.log('[OpenAI] Pre-warm failed (non-critical):', err.message);
     });
+  } else {
+    console.warn('[OpenAI] OPENAI_API_KEY is not set; OpenAI-backed features will answer 503');
+    openai = unconfiguredClient('openai');
   }
 
-  // Initialize Database with connection pooling
+  // The database pool is created lazily; this only logs whether it answers.
   initializeDatabase();
 
   // Initialize Google Generative AI
@@ -49,10 +75,11 @@ export function initializeServices() {
 }
 
 export function getOpenAI() {
+  if (!openai) openai = unconfiguredClient('openai');
   return openai;
 }
 
-export function getSupabase() {
+export function getDb() {
   return getDatabase();
 }
 

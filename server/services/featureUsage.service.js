@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { getSupabase } from '../config/services.config.js';
+import { getDb } from '../config/services.config.js';
 
 export async function reserveFeatureUsage({ userId, feature, period, limit, operationId = randomUUID() }) {
-  const { data, error } = await getSupabase().rpc('reserve_feature_usage', {
+  const { data, error } = await getDb().rpc('reserve_feature_usage', {
     p_operation_id: operationId,
     p_user_id: userId,
     p_feature: feature,
@@ -18,14 +18,14 @@ export async function reserveFeatureUsage({ userId, feature, period, limit, oper
 
 export async function finalizeFeatureUsage(operationId) {
   if (!operationId) return true;
-  const { data, error } = await getSupabase().rpc('finalize_feature_usage', { p_operation_id: operationId });
+  const { data, error } = await getDb().rpc('finalize_feature_usage', { p_operation_id: operationId });
   if (error) throw error;
   return data !== false;
 }
 
 export async function releaseFeatureUsage(operationId) {
   if (!operationId) return true;
-  const { data, error } = await getSupabase().rpc('release_feature_usage', { p_operation_id: operationId });
+  const { data, error } = await getDb().rpc('release_feature_usage', { p_operation_id: operationId });
   if (error) throw error;
   return data !== false;
 }

@@ -27,3 +27,9 @@ dist-ssr
 .env
 .env.local
 .env.production
+
+# End-to-end tests (Playwright): builds, logs, state, reports
+.e2e/
+test-results/
+playwright-report/
+blob-report/

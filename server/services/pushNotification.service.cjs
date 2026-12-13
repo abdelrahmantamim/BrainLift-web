@@ -1,17 +1,31 @@
 const { Expo } = require('expo-server-sdk');
-const { v4: uuidv4 } = require('uuid');
-const { Pool } = require('pg');
 const webpush = require('web-push');
 // Simple console logging for now
 
 // Dynamic imports for ES modules
-let getSupabase, getDatabase;
-(async () => {
-  const servicesConfig = await import('../config/services.config.js');
-  const databaseConfig = await import('../config/database.config.js');
-  getSupabase = servicesConfig.getSupabase;
-  getDatabase = databaseConfig.getDatabase;
-})();
+let getDb;
+const servicesReady = import('../config/services.config.js').then((servicesConfig) => {
+  getDb = servicesConfig.getDb;
+});
+servicesReady.catch((error) => {
+  console.error('[PushNotification] Failed to load the database client:', error.message);
+});
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Every user has one id — the UUID in "user".id, which is also profiles.id and
+ * the user_id of every table here. There is nothing to map and nothing to
+ * invent: anything that is not a UUID is not a user.
+ */
+function canonicalUserId(userId) {
+  if (typeof userId !== 'string' || !UUID_PATTERN.test(userId)) {
+    const error = new Error('Invalid user id');
+    error.status = 400;
+    throw error;
+  }
+  return userId.toLowerCase();
+}
 
 // Create a new Expo SDK client
 const expo = new Expo();
@@ -27,71 +41,14 @@ if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) {
 
 class PushNotificationService {
   constructor() {
-    this._supabase = null;
-    this._pool = null;
-    this.idMappingCache = new Map();
+    this._db = null;
   }
 
-  get supabase() {
-    if (!this._supabase) {
-      this._supabase = getSupabase();
+  get db() {
+    if (!this._db) {
+      this._db = getDb();
     }
-    return this._supabase;
-  }
-
-  get pool() {
-    if (!this._pool) {
-      // Create PostgreSQL pool directly
-      this._pool = new Pool({
-        connectionString: process.env.DATABASE_URL,
-        ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false
-      });
-    }
-    return this._pool;
-  }
-
-  /**
-   * Get or create UUID mapping for Better Auth ID
-   */
-  async getOrCreateUUID(betterAuthId) {
-    if (!betterAuthId) return null;
-    
-    // Check if it's already a UUID
-    if (betterAuthId.match(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i)) {
-      return betterAuthId;
-    }
-    
-    // Check cache first
-    if (this.idMappingCache.has(betterAuthId)) {
-      return this.idMappingCache.get(betterAuthId);
-    }
-    
-    try {
-      // Check for existing mapping
-      const existingMapping = await this.pool.query(
-        'SELECT uuid FROM auth_id_mapping WHERE better_auth_id = $1',
-        [betterAuthId]
-      );
-      
-      if (existingMapping.rows.length > 0) {
-        const uuid = existingMapping.rows[0].uuid;
-        this.idMappingCache.set(betterAuthId, uuid);
-        return uuid;
-      }
-      
-      // Create new mapping
-      const newUuid = uuidv4();
-      await this.pool.query(
-        'INSERT INTO auth_id_mapping (better_auth_id, uuid) VALUES ($1, $2)',
-        [betterAuthId, newUuid]
-      );
-      
-      this.idMappingCache.set(betterAuthId, newUuid);
-      return newUuid;
-    } catch (error) {
-      console.error('[PushNotification] Error managing ID mapping:', error);
-      return uuidv4();
-    }
+    return this._db;
   }
 
   /**
@@ -104,11 +61,10 @@ class PushNotificationService {
         throw new Error('Invalid Expo push token');
       }
 
-      // Get or create UUID for the user ID
-      const mappedUserId = await this.getOrCreateUUID(userId);
+      const mappedUserId = canonicalUserId(userId);
 
       // Upsert the push token
-      const { data, error } = await this.supabase
+      const { data, error } = await this.db
         .from('push_tokens')
         .upsert(
           {
@@ -143,10 +99,9 @@ class PushNotificationService {
    */
   async unregisterPushToken(userId, token) {
     try {
-      // Get UUID for the user ID
-      const mappedUserId = await this.getOrCreateUUID(userId);
+      const mappedUserId = canonicalUserId(userId);
       
-      const { error } = await this.supabase
+      const { error } = await this.db
         .from('push_tokens')
         .update({ is_active: false })
         .match({ user_id: mappedUserId, token });
@@ -166,11 +121,10 @@ class PushNotificationService {
    */
   async sendToUser(userId, { title, body, data = {}, priority = 'default' }) {
     try {
-      // Get UUID for the user ID
-      const mappedUserId = await this.getOrCreateUUID(userId);
+      const mappedUserId = canonicalUserId(userId);
       
       // Get active push tokens for the user
-      const { data: tokens, error } = await this.supabase
+      const { data: tokens, error } = await this.db
         .from('push_tokens')
         .select('*')
         .match({ user_id: mappedUserId, is_active: true });
@@ -249,9 +203,9 @@ class PushNotificationService {
   /**
    * Send notification to a segment of users
    */
-  async sendToSegment(segment, title, body, data = {}) {
+  async sendToSegment(segment, title, body, data = {}, filters = {}) {
     try {
-      let query = this.supabase
+      let query = this.db
         .from('push_tokens')
         .select('*, profiles!inner(*)')
         .eq('is_active', true);
@@ -278,9 +232,6 @@ class PushNotificationService {
             const customDate = new Date();
             customDate.setDate(customDate.getDate() - filters.last_active_days);
             query = query.gte('profiles.last_active_at', customDate.toISOString());
-          }
-          if (filters.min_sessions) {
-            query = query.gte('profiles.total_sessions', filters.min_sessions);
           }
           break;
       }
@@ -321,13 +272,10 @@ class PushNotificationService {
    */
   async sendToUsers(userIds, title, body, data = {}) {
     try {
-      // Map all user IDs to UUIDs
-      const mappedUserIds = await Promise.all(
-        userIds.map(id => this.getOrCreateUUID(id))
-      );
+      const mappedUserIds = userIds.map(canonicalUserId);
       
       // Get push tokens for the specified users
-      const { data: tokens, error } = await this.supabase
+      const { data: tokens, error } = await this.db
         .from('push_tokens')
         .select('*')
         .in('user_id', mappedUserIds)
@@ -357,7 +305,7 @@ class PushNotificationService {
       
       // Save to history
       for (let i = 0; i < tokens.length; i++) {
-        await this.supabase
+        await this.db
           .from('notification_history')
           .insert({
             user_id: tokens[i].user_id,
@@ -385,10 +333,9 @@ class PushNotificationService {
    */
   async scheduleNotification(userId, notification, scheduledFor) {
     try {
-      // Get UUID for the user ID
-      const mappedUserId = await this.getOrCreateUUID(userId);
+      const mappedUserId = canonicalUserId(userId);
       
-      const { data, error } = await this.supabase
+      const { data, error } = await this.db
         .from('notification_queue')
         .insert({
           user_id: mappedUserId,
@@ -419,7 +366,7 @@ class PushNotificationService {
   async processScheduledNotifications() {
     try {
       // Get pending notifications that are due
-      const { data: notifications, error } = await this.supabase
+      const { data: notifications, error } = await this.db
         .from('notification_queue')
         .select('*')
         .eq('status', 'pending')
@@ -435,7 +382,7 @@ class PushNotificationService {
       for (const notification of notifications) {
         try {
           // Update status to processing
-          await this.supabase
+          await this.db
             .from('notification_queue')
             .update({ 
               status: 'processing',
@@ -452,7 +399,7 @@ class PushNotificationService {
           });
 
           // Mark as sent
-          await this.supabase
+          await this.db
             .from('notification_queue')
             .update({ status: 'sent' })
             .eq('id', notification.id);
@@ -461,7 +408,7 @@ class PushNotificationService {
           
           // Mark as failed if too many attempts
           if (notification.attempts >= 3) {
-            await this.supabase
+            await this.db
               .from('notification_queue')
               .update({ 
                 status: 'failed',
@@ -470,7 +417,7 @@ class PushNotificationService {
               .eq('id', notification.id);
           } else {
             // Reset to pending for retry
-            await this.supabase
+            await this.db
               .from('notification_queue')
               .update({ 
                 status: 'pending',
@@ -495,7 +442,7 @@ class PushNotificationService {
       const currentTime = `${currentHour.toString().padStart(2, '0')}:00:00`;
 
       // Get users who should receive reminders at this hour
-      const { data: users, error } = await this.supabase
+      const { data: users, error } = await this.db
         .from('notification_preferences')
         .select('user_id, profiles!inner(*)')
         .eq('enabled', true)
@@ -508,7 +455,7 @@ class PushNotificationService {
       console.info(`Sending daily reminders to ${users.length} users`);
 
       // Get the daily reminder template
-      const { data: template } = await this.supabase
+      const { data: template } = await this.db
         .from('notification_templates')
         .select('*')
         .eq('name', 'daily_reminder')
@@ -546,7 +493,7 @@ class PushNotificationService {
         sent_at: new Date().toISOString()
       }));
 
-      const { error } = await this.supabase
+      const { error } = await this.db
         .from('notification_logs')
         .insert(logs);
 
@@ -562,10 +509,9 @@ class PushNotificationService {
    */
   async updatePreferences(userId, preferences) {
     try {
-      // Get UUID for the user ID
-      const mappedUserId = await this.getOrCreateUUID(userId);
+      const mappedUserId = canonicalUserId(userId);
       
-      const { data, error } = await this.supabase
+      const { data, error } = await this.db
         .from('notification_preferences')
         .upsert(
           {
@@ -593,10 +539,9 @@ class PushNotificationService {
    */
   async getUserStats(userId) {
     try {
-      // Get UUID for the user ID
-      const mappedUserId = await this.getOrCreateUUID(userId);
+      const mappedUserId = canonicalUserId(userId);
       
-      const { data, error } = await this.supabase
+      const { data, error } = await this.db
         .rpc('get_user_notification_stats', { p_user_id: mappedUserId });
 
       if (error) throw error;
@@ -617,14 +562,13 @@ class PushNotificationService {
    */
   async registerWebPushSubscription(userId, subscription, device = {}) {
     try {
-      // Get UUID for the user ID
-      const mappedUserId = await this.getOrCreateUUID(userId);
+      const mappedUserId = canonicalUserId(userId);
       
       // Extract subscription details
       const { endpoint, keys } = subscription;
       
       // Upsert the web push subscription
-      const { data, error } = await this.supabase
+      const { data, error } = await this.db
         .from('push_tokens')
         .upsert(
           {
@@ -665,10 +609,9 @@ class PushNotificationService {
    */
   async unregisterWebPushSubscription(userId, endpoint) {
     try {
-      // Get UUID for the user ID
-      const mappedUserId = await this.getOrCreateUUID(userId);
+      const mappedUserId = canonicalUserId(userId);
       
-      const { error } = await this.supabase
+      const { error } = await this.db
         .from('push_tokens')
         .update({ is_active: false })
         .match({ 
@@ -772,7 +715,7 @@ class PushNotificationService {
       for (const message of webPushMessages) {
         try {
           // Extract subscription from device_info
-          const tokenData = await this.supabase
+          const tokenData = await this.db
             .from('push_tokens')
             .select('device_info')
             .eq('token', message.to)
@@ -802,7 +745,7 @@ class PushNotificationService {
               
               // Remove invalid subscriptions
               if (result.shouldRemove) {
-                await this.supabase
+                await this.db
                   .from('push_tokens')
                   .update({ is_active: false })
                   .eq('token', message.to);

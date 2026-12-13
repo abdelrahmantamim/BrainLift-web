@@ -33,7 +33,7 @@ const securityHeaders = helmet({
       scriptSrc: ["'self'", "'unsafe-inline'", "'unsafe-eval'"], // Consider removing unsafe-eval in production
       imgSrc: ["'self'", "data:", "https:", "blob:"],
       fontSrc: ["'self'", "https://fonts.gstatic.com"],
-      connectSrc: ["'self'", "https://api.openai.com", "https://supabase.co", "wss://supabase.co"],
+      connectSrc: ["'self'", "https://api.openai.com"],
       mediaSrc: ["'self'"],
       objectSrc: ["'none'"],
       childSrc: ["'self'"],
@@ -132,8 +132,8 @@ const productionCors = {
   },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
-  exposedHeaders: ['X-Total-Count', 'X-Page-Count'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'Cookie', 'Idempotency-Key', 'X-Requested-With'],
+  exposedHeaders: ['X-Total-Count', 'X-Page-Count', 'Retry-After', 'RateLimit-Reset', 'RateLimit-Remaining', 'Idempotency-Replayed', 'Content-Disposition'],
   maxAge: 86400 // 24 hours
 };
 

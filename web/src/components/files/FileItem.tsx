@@ -34,7 +34,12 @@ interface FileItemProps {
   onGenerateQuiz?: (file: UploadedFile) => void;
   onGenerateFlashcards?: (file: UploadedFile) => void;
   isSelected?: boolean;
+  /** When set, Delete is disabled and this sentence says why (e.g. no connection). */
+  deleteDisabledReason?: string;
 }
+
+/** The file is stored, but nothing can be generated from it. */
+export const NO_TEXT_MESSAGE = "Couldn't read text from this file";
 
 const getFileIcon = (fileType: string) => {
   const type = fileType.toLowerCase();
@@ -102,6 +107,7 @@ export const FileItem: React.FC<FileItemProps> = ({
   onGenerateQuiz,
   onGenerateFlashcards,
   isSelected,
+  deleteDisabledReason,
 }) => {
   const [showMenu, setShowMenu] = React.useState(false);
   const [menuPos, setMenuPos] = React.useState<{ top: number; left: number } | null>(null);
@@ -173,6 +179,7 @@ export const FileItem: React.FC<FileItemProps> = ({
             setShowMenu(false);
           }}
           className="flex items-center gap-2 w-full px-4 py-2 hover:bg-pg-cream transition-colors text-left text-sm text-pg-text"
+          data-testid="file-download"
         >
           <Download className="w-4 h-4" />
           Download
@@ -181,14 +188,23 @@ export const FileItem: React.FC<FileItemProps> = ({
         <button
           onClick={(e) => {
             e.stopPropagation();
+            if (deleteDisabledReason) return;
             onDelete(file);
             setShowMenu(false);
           }}
-          className="flex items-center gap-2 w-full px-4 py-2 hover:bg-pg-cream transition-colors text-left text-sm text-pg-coral"
+          disabled={Boolean(deleteDisabledReason)}
+          title={deleteDisabledReason}
+          className="flex items-center gap-2 w-full px-4 py-2 hover:bg-pg-cream transition-colors text-left text-sm text-pg-coral disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-transparent"
+          data-testid="file-delete"
         >
           <Trash2 className="w-4 h-4" />
           Delete
         </button>
+        {deleteDisabledReason && (
+          <p className="px-4 pb-2 text-xs text-pg-text-secondary max-w-[220px]" data-testid="file-delete-disabled-reason">
+            {deleteDisabledReason}
+          </p>
+        )}
       </div>
     </>,
     document.getElementById('modal-root') as HTMLElement
@@ -204,6 +220,9 @@ export const FileItem: React.FC<FileItemProps> = ({
           "overflow-hidden"
         )}
         onClick={handleClick}
+        data-testid="file-item"
+        data-file-id={file.id}
+        data-status={file.status}
       >
         {/* Checkbox */}
         <div className="mr-3">
@@ -236,6 +255,11 @@ export const FileItem: React.FC<FileItemProps> = ({
           {/* Name */}
           <div className="flex-1 min-w-0 px-2">
             <p className="font-medium truncate text-pg-text" title={file.fileName}>{file.fileName}</p>
+            {file.status === 'failed' && (
+              <p className="text-xs text-pg-coral truncate" title={file.error || NO_TEXT_MESSAGE} data-testid="file-processing-failed">
+                {NO_TEXT_MESSAGE}
+              </p>
+            )}
           </div>
 
           {/* Type */}
@@ -269,6 +293,7 @@ export const FileItem: React.FC<FileItemProps> = ({
                 setShowMenu(!showMenu);
               }}
               className="p-1.5 rounded-lg hover:bg-pg-navy/10 transition-colors opacity-0 group-hover:opacity-100"
+              data-testid="file-menu-button"
             >
               <MoreVertical className="w-4 h-4 text-pg-text" />
             </button>
@@ -288,6 +313,9 @@ export const FileItem: React.FC<FileItemProps> = ({
         file.status === 'failed' && "opacity-60"
       )}
       onClick={handleClick}
+      data-testid="file-item"
+      data-file-id={file.id}
+      data-status={file.status}
     >
       {/* Selection checkbox */}
       <div className="absolute top-3 left-3 z-10">
@@ -321,6 +349,7 @@ export const FileItem: React.FC<FileItemProps> = ({
             "p-1.5 rounded-lg bg-black/50 hover:bg-black/70 transition-all",
             "opacity-0 group-hover:opacity-100"
           )}
+          data-testid="file-menu-button"
         >
           <MoreVertical className="w-4 h-4" />
         </button>
@@ -375,8 +404,15 @@ export const FileItem: React.FC<FileItemProps> = ({
             </div>
           )}
 
+          {/* The file is stored but no text could be read from it */}
+          {file.status === 'failed' && (
+            <p className="text-xs font-medium text-pg-coral mt-2" data-testid="file-processing-failed">
+              {NO_TEXT_MESSAGE}
+            </p>
+          )}
+
           {/* Error message */}
-          {file.error && (
+          {file.error && file.error !== NO_TEXT_MESSAGE && (
             <p className="text-xs text-pg-coral mt-2 text-truncate" title={file.error}>
               {file.error}
             </p>

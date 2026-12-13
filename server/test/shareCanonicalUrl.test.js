@@ -3,9 +3,9 @@ import express from 'express';
 import request from 'supertest';
 
 // Mirrors server/test/webhook.test.js conventions: a minimal chainable
-// Supabase mock plus module mocks for the middleware the route pulls in.
+// Database mock plus module mocks for the middleware the route pulls in.
 
-const supabaseMock = {
+const dbMock = {
   from: vi.fn((table) => {
     const chain = {};
     chain.select = vi.fn(() => chain);
@@ -44,7 +44,7 @@ const supabaseMock = {
 };
 
 vi.mock('../config/services.config.js', () => ({
-  getSupabase: () => supabaseMock,
+  getDb: () => dbMock,
 }));
 
 vi.mock('../middleware/auth.middleware.js', () => ({
@@ -64,7 +64,7 @@ vi.mock('../middleware/requirePaidWeb.middleware.js', () => ({
 }));
 
 vi.mock('../middleware/syncUser.middleware.js', () => ({
-  syncUserToSupabase: (req, res, next) => next(),
+  ensureProfile: (req, res, next) => next(),
 }));
 
 vi.mock('../middleware/cache.middleware.js', () => ({

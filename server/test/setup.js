@@ -1,8 +1,12 @@
 import { vi } from 'vitest';
 
-// Build a chainable Supabase query builder that resolves to { data, error }.
+// Unit tests exercise AI routes with mocked providers; a placeholder key makes
+// the server treat AI as configured (tests of the unconfigured case unset it).
+process.env.OPENAI_API_KEY ||= 'test-openai-key';
+
+// Build a chainable query builder that resolves to { data, error }.
 // Pass a map of table -> result to control what each table query resolves to.
-export function makeSupabaseMock(resultByTable = {}) {
+export function makeDbMock(resultByTable = {}) {
   function builder(tableResult) {
     const chain = {};
     const methods = [

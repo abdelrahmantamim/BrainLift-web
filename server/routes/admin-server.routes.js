@@ -1,6 +1,6 @@
 import express from 'express';
 import { requireAdminAuth } from '../middleware/adminAuth.middleware.js';
-import { getSupabase } from '../config/services.config.js';
+import { getDb } from '../config/services.config.js';
 import os from 'os';
 import { fileURLToPath } from 'url';
 import { dirname } from 'path';
@@ -15,7 +15,7 @@ const router = express.Router();
 // Get server info
 router.get('/info', requireAdminAuth, async (req, res) => {
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Get database stats and model assignments
     const [
@@ -25,11 +25,11 @@ router.get('/info', requireAdminAuth, async (req, res) => {
       { count: totalFlashcards },
       { data: modelAssignments }
     ] = await Promise.all([
-      supabase.from('profiles').select('*', { count: 'exact', head: true }),
-      supabase.from('files').select('*', { count: 'exact', head: true }),
-      supabase.from('quizzes').select('*', { count: 'exact', head: true }),
-      supabase.from('flashcard_sets').select('*', { count: 'exact', head: true }),
-      supabase.from('model_assignments').select('*, ai_models(*)')
+      db.from('profiles').select('*', { count: 'exact', head: true }),
+      db.from('files').select('*', { count: 'exact', head: true }),
+      db.from('quizzes').select('*', { count: 'exact', head: true }),
+      db.from('flashcard_sets').select('*', { count: 'exact', head: true }),
+      db.from('model_assignments').select('*, ai_models(*)')
     ]);
     
     // Get server uptime and memory usage

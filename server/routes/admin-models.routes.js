@@ -1,6 +1,6 @@
 import express from 'express';
 import { requireAdminAuth } from '../middleware/adminAuth.middleware.js';
-import { getSupabase } from '../config/services.config.js';
+import { getDb } from '../config/services.config.js';
 import { getModelConfig, loadModelConfig } from '../utils/modelConfig.js';
 
 const router = express.Router();
@@ -8,10 +8,10 @@ const router = express.Router();
 // Get all available models and their current assignments
 router.get('/', requireAdminAuth, async (req, res) => {
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Get all available models from ai_models table
-    const { data: models, error: modelsError } = await supabase
+    const { data: models, error: modelsError } = await db
       .from('ai_models')
       .select('*')
       .eq('is_active', true)
@@ -21,7 +21,7 @@ router.get('/', requireAdminAuth, async (req, res) => {
     if (modelsError) throw modelsError;
     
     // Get current assignments from model_assignments table
-    const { data: assignments, error: assignmentsError } = await supabase
+    const { data: assignments, error: assignmentsError } = await db
       .from('model_assignments')
       .select('*, ai_models(*)')
       .order('feature', { ascending: true });
@@ -106,10 +106,10 @@ router.post('/', requireAdminAuth, async (req, res) => {
       });
     }
 
-    const supabase = getSupabase();
+    const db = getDb();
 
     // Check if model already exists
-    const { data: existing } = await supabase
+    const { data: existing } = await db
       .from('ai_models')
       .select('id')
       .eq('model_name', model_name)
@@ -121,7 +121,7 @@ router.post('/', requireAdminAuth, async (req, res) => {
       });
     }
 
-    const { data, error } = await supabase
+    const { data, error } = await db
       .from('ai_models')
       .insert({
         provider,
@@ -154,10 +154,10 @@ router.post('/', requireAdminAuth, async (req, res) => {
 router.delete('/:id', requireAdminAuth, async (req, res) => {
   try {
     const { id } = req.params;
-    const supabase = getSupabase();
+    const db = getDb();
 
     // Don't allow deleting a model that's currently assigned
-    const { data: assignments } = await supabase
+    const { data: assignments } = await db
       .from('model_assignments')
       .select('feature')
       .eq('model_id', id);
@@ -169,7 +169,7 @@ router.delete('/:id', requireAdminAuth, async (req, res) => {
       });
     }
 
-    const { error } = await supabase
+    const { error } = await db
       .from('ai_models')
       .delete()
       .eq('id', id);
@@ -188,10 +188,10 @@ router.delete('/:id', requireAdminAuth, async (req, res) => {
 // Get model assignments
 router.get('/assignments', requireAdminAuth, async (req, res) => {
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Get assignments with model details
-    const { data: assignments, error } = await supabase
+    const { data: assignments, error } = await db
       .from('model_assignments')
       .select('*, ai_models(*)')
       .order('feature', { ascending: true });
@@ -236,10 +236,10 @@ router.put('/assignments/:service', requireAdminAuth, async (req, res) => {
       });
     }
     
-    const supabase = getSupabase();
+    const db = getDb();
     
     // First, verify the model exists
-    const { data: model, error: modelError } = await supabase
+    const { data: model, error: modelError } = await db
       .from('ai_models')
       .select('*')
       .eq('id', modelId)
@@ -252,7 +252,7 @@ router.put('/assignments/:service', requireAdminAuth, async (req, res) => {
     }
     
     // Check if assignment exists
-    const { data: existing, error: checkError } = await supabase
+    const { data: existing, error: checkError } = await db
       .from('model_assignments')
       .select('*')
       .eq('feature', service)
@@ -261,7 +261,7 @@ router.put('/assignments/:service', requireAdminAuth, async (req, res) => {
     let result;
     if (existing && !checkError) {
       // Update existing assignment
-      const { data, error } = await supabase
+      const { data, error } = await db
         .from('model_assignments')
         .update({
           model_id: modelId,
@@ -275,7 +275,7 @@ router.put('/assignments/:service', requireAdminAuth, async (req, res) => {
       result = data;
     } else {
       // Create new assignment
-      const { data, error } = await supabase
+      const { data, error } = await db
         .from('model_assignments')
         .insert({
           feature: service,
@@ -426,7 +426,7 @@ router.post('/test', requireAdminAuth, async (req, res) => {
 // Get model usage statistics
 router.get('/usage', requireAdminAuth, async (req, res) => {
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     const { timeRange = '7d' } = req.query;
     
     // Calculate date range
@@ -446,7 +446,7 @@ router.get('/usage', requireAdminAuth, async (req, res) => {
     }
     
     // Get AI request counts from profiles
-    const { data: usageData, error } = await supabase
+    const { data: usageData, error } = await db
       .from('profiles')
       .select('daily_ai_requests, monthly_ai_requests, total_ai_requests')
       .gte('last_request_date', startDate.toISOString());

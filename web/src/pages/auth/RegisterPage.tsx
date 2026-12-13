@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import React, { useEffect, useState } from 'react';
+import { Link, useLocation } from 'react-router-dom';
 import { Loader2, Lock, ArrowRight, Star } from 'lucide-react';
 import { BrainLifting } from '@/components/common/BrainLifting';
 import { useAuthStore } from '@/store/authStore';
@@ -8,6 +8,10 @@ import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { useFeatureFlags } from '@/hooks/useFeatureFlags';
 import { AuthLayout } from '@/components/auth/AuthLayout';
+import { OAuthButtons } from '@/components/auth/OAuthButtons';
+import { SignedInRedirect } from '@/components/auth/SignedInRedirect';
+import { STUDY_LEVELS } from '@/components/auth/studyLevels';
+import { Select } from '@/components/ui/Select';
 
 const registerSchema = z.object({
   name: z.string().min(1, 'Name is required'),
@@ -31,18 +35,14 @@ const registerSchema = z.object({
 type RegisterFormData = z.infer<typeof registerSchema>;
 
 export const RegisterPage: React.FC = () => {
-  const navigate = useNavigate();
+  const location = useLocation();
   const register = useAuthStore((state) => state.register);
+  const isAuthenticated = useAuthStore((state) => state.isAuthenticated);
+  const clearSignOutReason = useAuthStore((state) => state.clearSignOutReason);
   const [isLoading, setIsLoading] = useState(false);
   const { isWebLoginEnabled, isLoading: isCheckingFlags } = useFeatureFlags();
-
-  const studentTypes = [
-    { value: 'elementary', label: 'Elementary' },
-    { value: 'middle_school', label: 'Middle School' },
-    { value: 'high_school', label: 'High School' },
-    { value: 'college', label: 'College' },
-    { value: 'adult', label: 'Adult Learner' },
-  ];
+  // The page the visitor asked for before being sent to sign in (see ProtectedRoute).
+  const from = (location.state as { from?: string } | null)?.from ?? null;
 
   const {
     register: formRegister,
@@ -50,7 +50,12 @@ export const RegisterPage: React.FC = () => {
     formState: { errors },
   } = useForm<RegisterFormData>({
     resolver: zodResolver(registerSchema),
+    defaultValues: { studentType: '' },
   });
+
+  useEffect(() => {
+    clearSignOutReason();
+  }, [clearSignOutReason]);
 
   const onSubmit = async (data: RegisterFormData) => {
     setIsLoading(true);
@@ -62,13 +67,18 @@ export const RegisterPage: React.FC = () => {
         confirmPassword: data.confirmPassword,
         studentType: data.studentType,
       });
-      navigate('/dashboard');
+      // Email confirmation is off: the new account is signed in already and
+      // the redirect below takes over.
     } catch {
       // Error is handled by the store with toast
     } finally {
       setIsLoading(false);
     }
   };
+
+  if (isAuthenticated) {
+    return <SignedInRedirect />;
+  }
 
   if (isCheckingFlags) {
     return (
@@ -81,7 +91,7 @@ export const RegisterPage: React.FC = () => {
   if (!isWebLoginEnabled) {
     return (
       <AuthLayout>
-        <div className="glass-auth p-8 text-center">
+        <div className="glass-auth p-5 sm:p-8 text-center">
           <div className="flex flex-col items-center mb-6">
             <div className="w-16 h-16 rounded-full bg-pg-navy border-3 border-pg-navy flex items-center justify-center mb-4">
               <Lock className="w-8 h-8 text-white" />
@@ -101,7 +111,7 @@ export const RegisterPage: React.FC = () => {
 
   return (
     <AuthLayout>
-      <div className="glass-auth p-8">
+      <div className="glass-auth p-5 sm:p-8">
         <div className="text-center mb-6">
           <h1 className="font-heading text-3xl text-pg-navy mb-2">Join BrainLift!</h1>
           <p className="text-pg-text-secondary">Start your learning adventure today</p>
@@ -112,7 +122,7 @@ export const RegisterPage: React.FC = () => {
           </div>
         </div>
 
-        <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
+        <form onSubmit={handleSubmit(onSubmit)} className="space-y-4" data-testid="register-form" noValidate>
           <div>
             <label htmlFor="name" className="block text-sm font-semibold text-pg-text mb-1.5">
               Full Name
@@ -121,8 +131,10 @@ export const RegisterPage: React.FC = () => {
               {...formRegister('name')}
               type="text"
               id="name"
-              className="w-full input-auth"
-              placeholder="John Doe"
+              autoComplete="name"
+              data-testid="register-name"
+              className="block w-full min-w-0 input-auth"
+              placeholder="Your name"
             />
             {errors.name && (
               <p className="mt-1 text-sm text-pg-coral font-medium">{errors.name.message}</p>
@@ -137,7 +149,10 @@ export const RegisterPage: React.FC = () => {
               {...formRegister('email')}
               type="email"
               id="email"
-              className="w-full input-auth"
+              autoComplete="email"
+              inputMode="email"
+              data-testid="register-email"
+              className="block w-full min-w-0 input-auth"
               placeholder="you@example.com"
             />
             {errors.email && (
@@ -153,9 +168,15 @@ export const RegisterPage: React.FC = () => {
               {...formRegister('password')}
               type="password"
               id="password"
-              className="w-full input-auth"
-              placeholder="Min 8 chars, mixed case, number & symbol"
+              autoComplete="new-password"
+              data-testid="register-password"
+              aria-describedby="password-hint"
+              className="block w-full min-w-0 input-auth"
+              placeholder="Create a password"
             />
+            <p id="password-hint" className="mt-1 text-xs text-pg-text-secondary">
+              At least 8 characters, with upper and lower case, a number and a symbol.
+            </p>
             {errors.password && (
               <p className="mt-1 text-sm text-pg-coral font-medium">{errors.password.message}</p>
             )}
@@ -169,7 +190,9 @@ export const RegisterPage: React.FC = () => {
               {...formRegister('confirmPassword')}
               type="password"
               id="confirmPassword"
-              className="w-full input-auth"
+              autoComplete="new-password"
+              data-testid="register-confirm-password"
+              className="block w-full min-w-0 input-auth"
               placeholder="Repeat your password"
             />
             {errors.confirmPassword && (
@@ -181,18 +204,14 @@ export const RegisterPage: React.FC = () => {
             <label htmlFor="studentType" className="block text-sm font-semibold text-pg-text mb-1.5">
               I am a...
             </label>
-            <select
+            <Select
               {...formRegister('studentType')}
               id="studentType"
-              className="w-full input-auth"
-            >
-              <option value="">Select your level</option>
-              {studentTypes.map((type) => (
-                <option key={type.value} value={type.value}>
-                  {type.label}
-                </option>
-              ))}
-            </select>
+              data-testid="register-study-level"
+              options={STUDY_LEVELS}
+              placeholder="Select your level"
+              invalid={!!errors.studentType}
+            />
             {errors.studentType && (
               <p className="mt-1 text-sm text-pg-coral font-medium">{errors.studentType.message}</p>
             )}
@@ -203,13 +222,14 @@ export const RegisterPage: React.FC = () => {
               {...formRegister('terms')}
               type="checkbox"
               id="terms"
-              className="w-4 h-4 mt-0.5 rounded border-2 border-pg-navy accent-[var(--pg-coral)]"
+              data-testid="register-terms"
+              className="w-4 h-4 mt-0.5 shrink-0 rounded border-2 border-pg-navy accent-[var(--pg-coral)]"
             />
             <label htmlFor="terms" className="ml-2 text-sm text-pg-text-secondary">
               I agree to the{' '}
-              <Link to="/terms-of-service" className="link-auth">Terms of Service</Link>{' '}
+              <Link to="/terms" className="link-auth">Terms of Service</Link>{' '}
               and{' '}
-              <Link to="/privacy-policy" className="link-auth">Privacy Policy</Link>
+              <Link to="/privacy" className="link-auth">Privacy Policy</Link>
             </label>
           </div>
           {errors.terms && (
@@ -219,6 +239,7 @@ export const RegisterPage: React.FC = () => {
           <button
             type="submit"
             disabled={isLoading}
+            data-testid="register-submit"
             className="w-full btn-gradient py-3.5 text-base flex items-center justify-center gap-2 cursor-pointer"
           >
             {isLoading ? (
@@ -235,10 +256,12 @@ export const RegisterPage: React.FC = () => {
           </button>
         </form>
 
+        <OAuthButtons next={from} />
+
         <div className="mt-6 text-center">
           <p className="text-sm text-pg-text-secondary">
             Already have an account?{' '}
-            <Link to="/auth/login" className="link-auth">
+            <Link to="/auth/login" state={location.state} className="link-auth">
               Sign in
             </Link>
           </p>

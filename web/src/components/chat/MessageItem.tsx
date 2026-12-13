@@ -58,7 +58,7 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message, userAvatarUrl
             <User className="w-5 h-5 sm:w-6 sm:h-6 text-white" />
           )
         ) : (
-          <img src={BrainLiftLogo} alt="BrainLift AI" className="w-full h-full object-contain" />
+          <img src={BrainLiftLogo} alt="Tutor" className="w-full h-full object-contain" />
         )}
       </div>
 
@@ -221,7 +221,7 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message, userAvatarUrl
         onClose={() => setShowShareModal(false)}
         contentType="message"
         contentId={message.sessionId}
-        title="AI Response"
+        title="Tutor reply"
       />
     </div>
   );

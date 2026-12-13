@@ -1,286 +1,264 @@
-import React, { useState } from 'react';
-import { ArrowLeft, Plus, Trash2, GripVertical, Check } from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
+import { ArrowLeft, Plus } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
-import { quizService } from '@/services/quiz.service';
-import { useQuizStore } from '@/store/quizStore';
 import toast from 'react-hot-toast';
 import { cn } from '@/lib/utils';
+import { Select } from '@/components/ui/Select';
+import { QuestionFields } from '@/components/quiz/QuestionFields';
+import { TagsInput } from '@/components/quiz/TagsInput';
+import {
+  addOption,
+  addQuestion,
+  applyText,
+  blankQuestion,
+  docEqual,
+  isQuestionValid,
+  moveQuestion,
+  removeOption,
+  removeQuestion,
+  setCategory,
+  setCorrectAnswer,
+  setDifficulty,
+  setTags,
+  toQuizQuestion,
+  type EditorDoc,
+  type EditorQuestion,
+  type TextTarget,
+} from '@/components/quiz/quizEditor';
+import { newId } from '@/components/quiz/newId';
+import { sync, useDraft } from '@/sync';
+import { DIFFICULTY_OPTIONS, categoryOptions, isQuizDifficulty } from '@/types/quiz.types';
 
-interface QuestionEntry {
-  question: string;
-  options: string[];
-  correctAnswer: number;
-  explanation: string;
+const fieldClass =
+  'block w-full min-w-0 rounded-xl border-2 border-[color:var(--pg-border)] bg-pg-surface px-3.5 py-2.5 text-base font-body text-pg-text placeholder:text-pg-text-secondary focus:border-pg-coral focus:outline-none focus:ring-0';
+
+function isBlank(question: EditorQuestion): boolean {
+  return !question.question.trim() && !question.explanation.trim() && question.options.every((option) => !option.trim());
 }
 
-const emptyQuestion = (): QuestionEntry => ({
-  question: '',
-  options: ['', '', '', ''],
-  correctAnswer: 0,
-  explanation: '',
-});
+function emptyForm(): EditorDoc {
+  return { title: '', description: '', difficulty: 'medium', category: 'general', tags: [], questions: [blankQuestion(newId())] };
+}
+
+/** A stored draft from an older build, or one damaged in storage, must not crash the form. */
+function isForm(value: unknown): value is EditorDoc {
+  const form = value as Partial<EditorDoc> | null;
+  return (
+    typeof form === 'object' &&
+    form !== null &&
+    typeof form.title === 'string' &&
+    typeof form.description === 'string' &&
+    Array.isArray(form.tags) &&
+    Array.isArray(form.questions) &&
+    form.questions.every((q) => q && typeof q.id === 'string' && Array.isArray(q.options))
+  );
+}
 
 export const QuizCreatePage: React.FC = () => {
   const navigate = useNavigate();
-  const { fetchQuizzes } = useQuizStore();
-  const [title, setTitle] = useState('');
-  const [description, setDescription] = useState('');
-  const [difficulty, setDifficulty] = useState<'easy' | 'medium' | 'hard'>('medium');
-  const [category, setCategory] = useState('general');
-  const [questions, setQuestions] = useState<QuestionEntry[]>([emptyQuestion()]);
-  const [isSubmitting, setIsSubmitting] = useState(false);
+  const initial = useMemo(emptyForm, []);
+  const { value, setValue, clear, ready } = useDraft<EditorDoc>('quiz-create', initial);
+  const form = isForm(value) ? value : initial;
+  const [saving, setSaving] = useState(false);
+  const [tried, setTried] = useState(false);
+  const titleRef = useRef<HTMLInputElement>(null);
 
-  const addQuestion = () => {
-    setQuestions([...questions, emptyQuestion()]);
-  };
+  // Half-typed text is the draft; every change goes straight into it.
+  const change = (operation: (doc: EditorDoc) => EditorDoc) => setValue((current) => operation(isForm(current) ? current : initial));
+  const onText = (target: TextTarget, text: string) => change((doc) => applyText(doc, { target, value: text }));
 
-  const removeQuestion = (index: number) => {
-    if (questions.length <= 1) return;
-    setQuestions(questions.filter((_, i) => i !== index));
-  };
+  const kept = form.questions.filter((question) => !isBlank(question));
+  const incomplete = kept.filter((question) => !isQuestionValid(question)).length;
+  const titleMissing = !form.title.trim();
+  const dirty = !docEqual(form, { ...initial, questions: form.questions }) || kept.length > 0;
 
-  const updateQuestion = (index: number, field: keyof QuestionEntry, value: string | number | string[]) => {
-    const updated = [...questions];
-    updated[index] = { ...updated[index], [field]: value };
-    setQuestions(updated);
-  };
-
-  const updateOption = (qIndex: number, oIndex: number, value: string) => {
-    const updated = [...questions];
-    const newOptions = [...updated[qIndex].options];
-    newOptions[oIndex] = value;
-    updated[qIndex] = { ...updated[qIndex], options: newOptions };
-    setQuestions(updated);
-  };
-
-  const handleSubmit = async () => {
-    if (!title.trim()) {
-      toast.error('Please enter a quiz title');
+  const handleSave = async () => {
+    if (saving) return;
+    setTried(true);
+    if (titleMissing) {
+      titleRef.current?.focus();
       return;
     }
-
-    const validQuestions = questions.filter(
-      q => q.question.trim() && q.options.every(o => o.trim())
-    );
-
-    if (validQuestions.length === 0) {
-      toast.error('Add at least one complete question with all options filled');
-      return;
-    }
-
-    setIsSubmitting(true);
+    if (kept.length === 0) return;
+    setSaving(true);
     try {
-      await quizService.createQuiz({
-        title: title.trim(),
-        description: description.trim() || undefined,
-        questions: validQuestions.map(q => ({
-          question: q.question,
-          options: q.options,
-          correctAnswer: q.correctAnswer,
-          explanation: q.explanation || undefined,
-        })),
-        difficulty,
-        category,
+      await sync.quizzes.create({
+        title: form.title.trim(),
+        description: form.description.trim() === '' ? null : form.description.trim(),
+        // Rows nobody typed in are left out; an unfinished question is saved
+        // as it is and can be completed later in the editor.
+        questions: kept.map(toQuizQuestion),
+        tags: form.tags,
+        category: form.category,
+        difficulty: form.difficulty,
       });
-      toast.success('Quiz created!');
-      await fetchQuizzes();
+      clear();
+      toast.success(incomplete > 0 ? 'Quiz saved. Finish the incomplete questions before starting it.' : 'Quiz saved');
       navigate('/quizzes');
-    } catch {
-      toast.error('Failed to create quiz');
-    } finally {
-      setIsSubmitting(false);
+    } catch (error) {
+      const full = error instanceof Error && /quota|storage/i.test(`${error.name} ${error.message}`);
+      toast.error(full ? "Couldn't save — storage is full" : "Couldn't save the quiz on this device. Please try again.");
+      setSaving(false);
     }
   };
 
-  const filledCount = questions.filter(
-    q => q.question.trim() && q.options.every(o => o.trim())
-  ).length;
+  // Nothing is drawn until the stored draft has been read, so a restored
+  // form is never briefly replaced (and then overwritten) by an empty one.
+  if (!ready) {
+    return <div data-testid="quiz-create-loading" aria-busy="true" className="mx-auto min-h-[50vh] w-full max-w-4xl" />;
+  }
 
   return (
-    <div className="h-[calc(100vh-8rem)] lg:h-[calc(100vh-7rem)] flex flex-col">
-      <div className="flex-1 overflow-y-auto">
-        <div className="max-w-3xl mx-auto px-6 py-8">
-          {/* Header */}
-          <div className="pg-card shadow-clay-coral p-6 mb-6">
-            <div className="flex items-center gap-4">
-              <button
-                onClick={() => navigate('/quizzes')}
-                className="p-2 rounded-lg hover:bg-pg-cream transition-colors"
-              >
-                <ArrowLeft className="w-5 h-5 text-pg-navy" />
-              </button>
-              <div>
-                <h1 className="text-2xl font-heading font-bold text-pg-coral">
-                  Create Quiz
-                </h1>
-                <p className="text-pg-text-secondary font-body text-sm">Build your own multiple choice quiz</p>
-              </div>
-            </div>
-          </div>
+    <div className="mx-auto w-full min-w-0 max-w-4xl" data-testid="quiz-create-page">
+      <div className="mb-4 flex min-w-0 items-center gap-3 rounded-2xl border-3 border-pg-navy bg-pg-surface p-4 shadow-clay-coral sm:mb-6 sm:p-5">
+        <button
+          type="button"
+          onClick={() => navigate('/quizzes')}
+          aria-label="Back to quizzes"
+          className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border-2 border-[color:var(--pg-border)] text-pg-navy hover:bg-pg-cream"
+        >
+          <ArrowLeft aria-hidden="true" className="h-5 w-5" />
+        </button>
+        <div className="min-w-0">
+          <h1 className="font-heading text-2xl text-pg-navy">Create a quiz</h1>
+          <p className="text-sm font-body text-pg-text-secondary">Your work is kept on this device as you type.</p>
+        </div>
+      </div>
 
-          {/* Quiz Info */}
-          <div className="pg-card shadow-clay-teal p-6 mb-6 space-y-4">
-            <div>
-              <label className="block text-sm font-body font-medium text-pg-navy mb-2">Quiz Title *</label>
-              <input
-                type="text"
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-                placeholder="e.g., Physics Midterm Review"
-                className="input-auth"
-                autoFocus
-              />
-            </div>
-            <div>
-              <label className="block text-sm font-body font-medium text-pg-navy mb-2">Description</label>
-              <textarea
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-                placeholder="Optional description..."
-                rows={2}
-                className="input-auth resize-none"
-              />
-            </div>
-            <div className="grid grid-cols-2 gap-4">
-              <div>
-                <label className="block text-sm font-body font-medium text-pg-navy mb-2">Difficulty</label>
-                <select
-                  value={difficulty}
-                  onChange={(e) => setDifficulty(e.target.value as 'easy' | 'medium' | 'hard')}
-                  className="input-auth"
-                >
-                  <option value="easy">Easy</option>
-                  <option value="medium">Medium</option>
-                  <option value="hard">Hard</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-sm font-body font-medium text-pg-navy mb-2">Category</label>
-                <select
-                  value={category}
-                  onChange={(e) => setCategory(e.target.value)}
-                  className="input-auth"
-                >
-                  <option value="general">General</option>
-                  <option value="science">Science</option>
-                  <option value="math">Math</option>
-                  <option value="history">History</option>
-                  <option value="language">Language</option>
-                  <option value="programming">Programming</option>
-                </select>
-              </div>
-            </div>
-          </div>
-
-          {/* Questions */}
-          <div className="space-y-4 mb-6">
-            {questions.map((q, qIndex) => {
-              const cardColors = ['coral', 'teal', 'yellow', 'lilac'];
-              const cardColor = cardColors[qIndex % cardColors.length];
-              return (
-                <div key={qIndex} className={`pg-card shadow-clay-${cardColor} p-5 group`}>
-                  <div className="flex items-center justify-between mb-4">
-                    <div className="flex items-center gap-2 text-pg-text-secondary font-body">
-                      <GripVertical className="w-4 h-4" />
-                      <span className="text-sm font-medium">Question {qIndex + 1}</span>
-                    </div>
-                    {questions.length > 1 && (
-                      <button
-                        onClick={() => removeQuestion(qIndex)}
-                        className="p-1.5 rounded-lg hover:bg-red-100 text-pg-text-secondary hover:text-red-600 transition-colors opacity-0 group-hover:opacity-100"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="space-y-3">
-                    <div>
-                      <label className="block text-xs text-pg-text-secondary font-body mb-1">Question</label>
-                      <textarea
-                        value={q.question}
-                        onChange={(e) => updateQuestion(qIndex, 'question', e.target.value)}
-                        placeholder="Enter your question..."
-                        rows={2}
-                        className="input-auth resize-none text-sm"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-xs text-pg-text-secondary font-body mb-2">Options (click to mark correct answer)</label>
-                      <div className="space-y-2">
-                        {q.options.map((option, oIndex) => (
-                          <div key={oIndex} className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => updateQuestion(qIndex, 'correctAnswer', oIndex)}
-                              className={cn(
-                                "w-7 h-7 rounded-full flex items-center justify-center flex-shrink-0 transition-all border-2",
-                                q.correctAnswer === oIndex
-                                  ? "bg-green-500 border-green-500 text-white"
-                                  : "border-pg-navy hover:border-green-500"
-                              )}
-                            >
-                              {q.correctAnswer === oIndex && <Check className="w-4 h-4" />}
-                            </button>
-                            <input
-                              type="text"
-                              value={option}
-                              onChange={(e) => updateOption(qIndex, oIndex, e.target.value)}
-                              placeholder={`Option ${String.fromCharCode(65 + oIndex)}`}
-                              className="input-auth text-sm"
-                            />
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div>
-                      <label className="block text-xs text-pg-text-secondary font-body mb-1">Explanation (optional)</label>
-                      <input
-                        type="text"
-                        value={q.explanation}
-                        onChange={(e) => updateQuestion(qIndex, 'explanation', e.target.value)}
-                        placeholder="Why is this the correct answer?"
-                        className="input-auth text-sm"
-                      />
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-
-          {/* Add Question Button */}
-          <button
-            onClick={addQuestion}
-            className="w-full p-4 pg-card shadow-clay-lilac hover:bg-pg-cream transition-all duration-200 flex items-center justify-center gap-2 text-pg-text-secondary hover:text-pg-navy font-body mb-8"
-          >
-            <Plus className="w-5 h-5" />
-            Add Question ({questions.length})
-          </button>
-
-          {/* Submit */}
-          <div className="pg-card shadow-clay-yellow p-6 flex items-center justify-between">
-            <p className="text-sm text-pg-text-secondary font-body">
-              {filledCount} question{filledCount !== 1 ? 's' : ''} ready
+      <section aria-label="Quiz details" className="mb-4 space-y-4 rounded-2xl border-3 border-pg-navy bg-pg-surface p-4 sm:mb-6 sm:p-6">
+        <div>
+          <label htmlFor="quiz-title" className="mb-1 block text-sm font-body font-semibold text-pg-navy">
+            Title
+          </label>
+          <input
+            id="quiz-title"
+            ref={titleRef}
+            type="text"
+            data-testid="quiz-title-input"
+            value={form.title}
+            maxLength={300}
+            onChange={(event) => onText({ field: 'title' }, event.target.value)}
+            placeholder="e.g. Physics midterm review"
+            aria-invalid={tried && titleMissing}
+            className={cn(fieldClass, tried && titleMissing && 'border-red-500')}
+          />
+          {tried && titleMissing && (
+            <p role="alert" className="mt-1 text-sm font-body text-pg-coral">
+              Give the quiz a title.
             </p>
-            <div className="flex gap-3">
-              <button
-                onClick={() => navigate('/quizzes')}
-                className="pg-btn pg-btn-outline"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={handleSubmit}
-                disabled={isSubmitting || !title.trim() || filledCount === 0}
-                className="pg-btn pg-btn-coral disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                {isSubmitting ? 'Creating...' : 'Create Quiz'}
-              </button>
-            </div>
+          )}
+        </div>
+        <div>
+          <label htmlFor="quiz-description" className="mb-1 block text-sm font-body font-semibold text-pg-navy">
+            Description <span className="font-normal text-pg-text-secondary">(optional)</span>
+          </label>
+          <textarea
+            id="quiz-description"
+            data-testid="quiz-description-input"
+            value={form.description}
+            maxLength={2000}
+            onChange={(event) => onText({ field: 'description' }, event.target.value)}
+            placeholder="What is this quiz about?"
+            rows={2}
+            className={cn(fieldClass, 'resize-y')}
+          />
+        </div>
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <div className="min-w-0">
+            <label htmlFor="quiz-difficulty" className="mb-1 block text-sm font-body font-semibold text-pg-navy">
+              Difficulty
+            </label>
+            <Select
+              id="quiz-difficulty"
+              data-testid="quiz-difficulty-select"
+              value={form.difficulty ?? ''}
+              onChange={(event) => change((doc) => setDifficulty(doc, isQuizDifficulty(event.target.value) ? event.target.value : null))}
+              options={[{ value: '', label: 'No difficulty' }, ...DIFFICULTY_OPTIONS]}
+            />
           </div>
+          <div className="min-w-0">
+            <label htmlFor="quiz-category" className="mb-1 block text-sm font-body font-semibold text-pg-navy">
+              Category
+            </label>
+            <Select
+              id="quiz-category"
+              data-testid="quiz-category-select"
+              value={form.category ?? ''}
+              onChange={(event) => change((doc) => setCategory(doc, event.target.value))}
+              options={[{ value: '', label: 'No category' }, ...categoryOptions(form.category)]}
+            />
+          </div>
+        </div>
+        <div>
+          <label htmlFor="quiz-tags" className="mb-1 block text-sm font-body font-semibold text-pg-navy">
+            Tags <span className="font-normal text-pg-text-secondary">(optional)</span>
+          </label>
+          <TagsInput id="quiz-tags" testId="quiz-tags-input" value={form.tags} onChange={(tags) => change((doc) => setTags(doc, tags))} />
+        </div>
+      </section>
+
+      <div className="space-y-4">
+        {form.questions.map((question, index) => (
+          <QuestionFields
+            key={question.id}
+            question={question}
+            index={index}
+            total={form.questions.length}
+            canRemove={form.questions.length > 1}
+            showIssues={!isBlank(question)}
+            onText={onText}
+            onCorrect={(optionIndex) => change((doc) => setCorrectAnswer(doc, question.id, optionIndex))}
+            onAddOption={() => change((doc) => addOption(doc, question.id))}
+            onRemoveOption={(optionIndex) => change((doc) => removeOption(doc, question.id, optionIndex))}
+            onMoveUp={() => change((doc) => moveQuestion(doc, question.id, -1))}
+            onMoveDown={() => change((doc) => moveQuestion(doc, question.id, 1))}
+            onRemove={() => change((doc) => removeQuestion(doc, question.id))}
+          />
+        ))}
+      </div>
+
+      <button
+        type="button"
+        data-testid="create-add-question"
+        onClick={() => {
+          const id = newId();
+          change((doc) => addQuestion(doc, id));
+        }}
+        className="mt-4 flex w-full items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-[color:var(--pg-border)] bg-pg-surface p-4 font-body font-semibold text-pg-navy hover:bg-pg-cream"
+      >
+        <Plus aria-hidden="true" className="h-5 w-5" />
+        Add question
+      </button>
+
+      <div className="mt-6 flex min-w-0 flex-col gap-3 rounded-2xl border-3 border-pg-navy bg-pg-surface p-4 sm:flex-row sm:items-center sm:justify-between sm:p-5">
+        <p className="min-w-0 text-sm font-body text-pg-text-secondary" role="status" data-testid="create-summary">
+          {tried && !titleMissing && kept.length === 0
+            ? 'Write at least one question before saving.'
+            : `${kept.length} question${kept.length === 1 ? '' : 's'}${incomplete > 0 ? ` · ${incomplete} not finished yet` : ''}`}
+        </p>
+        <div className="flex flex-col-reverse gap-2 sm:flex-row">
+          {dirty && (
+            <button
+              type="button"
+              data-testid="create-quiz-discard"
+              onClick={() => {
+                clear();
+                setTried(false);
+              }}
+              className="rounded-xl border-2 border-[color:var(--pg-border)] px-4 py-2.5 font-body font-semibold text-pg-navy hover:bg-pg-cream"
+            >
+              Discard
+            </button>
+          )}
+          <button
+            type="button"
+            data-testid="create-quiz-save"
+            onClick={handleSave}
+            disabled={saving}
+            className="btn-gradient rounded-xl px-6 py-2.5 font-heading text-white disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {saving ? 'Saving…' : 'Save quiz'}
+          </button>
         </div>
       </div>
     </div>

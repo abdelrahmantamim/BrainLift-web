@@ -1,4 +1,10 @@
+import type { AxiosRequestConfig } from 'axios';
 import api from './api';
+
+// The dashboard renders its own inline state when a load fails (saved data,
+// or a retry inside the section), so these requests opt out of the global
+// error toast raised by the response interceptor in api.ts.
+const QUIET: AxiosRequestConfig = { silent: true };
 
 // Types
 export interface DashboardStats {
@@ -96,7 +102,7 @@ export interface ActivityTrackingData {
 
 class StatsService {
   async getDashboardData(): Promise<DashboardData> {
-    const response = await api.get<DashboardData>('/stats/dashboard');
+    const response = await api.get<DashboardData>('/stats/dashboard', QUIET);
     return response.data;
   }
 
@@ -118,7 +124,7 @@ class StatsService {
     if (params?.offset) searchParams.append('offset', params.offset.toString());
     if (params?.type) searchParams.append('type', params.type);
 
-    const response = await api.get(`/stats/activities?${searchParams.toString()}`);
+    const response = await api.get(`/stats/activities?${searchParams.toString()}`, QUIET);
     return response.data;
   }
 
@@ -126,7 +132,7 @@ class StatsService {
     const searchParams = new URLSearchParams();
     if (date) searchParams.append('date', date);
 
-    const response = await api.get<DailyGoals>(`/stats/daily-goals?${searchParams.toString()}`);
+    const response = await api.get<DailyGoals>(`/stats/daily-goals?${searchParams.toString()}`, QUIET);
     return response.data;
   }
 
@@ -137,7 +143,7 @@ class StatsService {
     files?: number;
     studyMinutes?: number;
   }): Promise<{ success: boolean; goals: DailyGoals }> {
-    const response = await api.put('/stats/daily-goals', { goals });
+    const response = await api.put('/stats/daily-goals', { goals }, QUIET);
     return response.data;
   }
 
@@ -149,7 +155,7 @@ class StatsService {
       pointsEarned: number;
     };
   }> {
-    const response = await api.post('/stats/activities', data);
+    const response = await api.post('/stats/activities', data, QUIET);
     return response.data;
   }
 

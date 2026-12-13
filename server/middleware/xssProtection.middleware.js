@@ -2,6 +2,19 @@ import DOMPurify from 'isomorphic-dompurify';
 import lodash from 'lodash';
 const { escape: htmlEscape } = lodash;
 
+// Strip all HTML from a string, keeping its text.
+export const sanitizeText = (value) => DOMPurify.sanitize(value, {
+  ALLOWED_TAGS: [],
+  ALLOWED_ATTR: [],
+  KEEP_CONTENT: true
+});
+
+// Credentials are never rendered, and rewriting them changes what gets hashed:
+// a password containing "<" used to be stored as the hash of its sanitised
+// text. They pass through untouched (see utils/passwordHash.js for how hashes
+// made from sanitised passwords are still accepted).
+const isCredentialField = (key) => /password/i.test(key);
+
 // XSS sanitization middleware
 export const sanitizeInput = (req, res, next) => {
   // Recursively sanitize object properties
@@ -18,11 +31,7 @@ export const sanitizeInput = (req, res, next) => {
       for (const [key, value] of Object.entries(obj)) {
         if (typeof value === 'string') {
           // Basic text sanitization - remove all HTML
-          sanitized[key] = DOMPurify.sanitize(value, { 
-            ALLOWED_TAGS: [],
-            ALLOWED_ATTR: [],
-            KEEP_CONTENT: true
-          });
+          sanitized[key] = isCredentialField(key) ? value : sanitizeText(value);
         } else {
           sanitized[key] = sanitizeObject(value, depth + 1);
         }
@@ -215,6 +224,7 @@ export const sanitizeFileName = (filename) => {
 
 export default {
   sanitizeInput,
+  sanitizeText,
   sanitizeRichText,
   sanitizeResponse,
   validateContentType,

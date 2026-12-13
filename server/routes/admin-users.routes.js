@@ -1,7 +1,8 @@
 import express from 'express';
 import { requireAdminAuth } from '../middleware/adminAuth.middleware.js';
-import { getSupabase } from '../config/services.config.js';
-import bcrypt from 'bcryptjs';
+import { getDb } from '../config/services.config.js';
+import { randomUUID } from 'node:crypto';
+import { withTransaction } from '../db/index.js';
 
 const router = express.Router();
 
@@ -9,7 +10,7 @@ const router = express.Router();
 router.get('/search', requireAdminAuth, async (req, res) => {
   try {
     const { email, userId } = req.query;
-    const supabase = getSupabase();
+    const db = getDb();
 
     if (!email && !userId) {
       return res.status(400).json({
@@ -17,7 +18,7 @@ router.get('/search', requireAdminAuth, async (req, res) => {
       });
     }
 
-    let query = supabase
+    let query = db
       .from('profiles')
       .select('id, email, full_name, subscription_tier, subscription_end_date, created_at');
 
@@ -34,24 +35,15 @@ router.get('/search', requireAdminAuth, async (req, res) => {
     if (users && users.length > 0) {
       const user = users[0];
 
-      // Check if user has OAuth providers via Better Auth tables
-      let oauth_providers = [];
-      const { data: authUser } = await supabase
-        .from('user')
-        .select('id')
-        .eq('email', user.email)
-        .single();
+      // Sign-in providers linked to this user (the profile id is the user id)
+      const { data: accounts } = await db
+        .from('account')
+        .select('providerId')
+        .eq('userId', user.id);
 
-      if (authUser) {
-        const { data: accounts } = await supabase
-          .from('account')
-          .select('providerId')
-          .eq('userId', authUser.id);
-
-        oauth_providers = accounts
-          ? accounts.map(a => a.providerId).filter(p => p !== 'credential')
-          : [];
-      }
+      const oauth_providers = accounts
+        ? accounts.map(a => a.providerId).filter(p => p !== 'credential')
+        : [];
 
       res.json({
         user: {
@@ -74,23 +66,25 @@ router.get('/search', requireAdminAuth, async (req, res) => {
 // Get all users with pagination
 router.get('/', requireAdminAuth, async (req, res) => {
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     const { page = 1, limit = 20, search = '', role = '', status = '' } = req.query;
     
     const offset = (parseInt(page) - 1) * parseInt(limit);
     
     // Build query
-    let query = supabase
+    let query = db
       .from('profiles')
       .select('*', { count: 'exact' });
     
     // Apply filters
-    if (search) {
-      // Sanitize search input - escape PostgREST special characters
-      const sanitizedSearch = search.replace(/[%_\\.*(),:]/g, '');
-      if (sanitizedSearch) {
-        query = query.or(`email.ilike.%${sanitizedSearch}%,full_name.ilike.%${sanitizedSearch}%`);
-      }
+    if (typeof search === 'string' && search.trim()) {
+      // The text is matched literally: LIKE wildcards in it are escaped, and it
+      // travels as a bound value (structured conditions, not a filter string).
+      const pattern = `%${search.trim().replace(/[\\%_]/g, '\\$&')}%`;
+      query = query.or([
+        ['email', 'ilike', pattern],
+        ['full_name', 'ilike', pattern],
+      ]);
     }
     
     // Note: profiles table doesn't have a role column
@@ -113,19 +107,19 @@ router.get('/', requireAdminAuth, async (req, res) => {
     // Get usage statistics for each user
     const usersWithStats = await Promise.all(users.map(async (user) => {
       // Get quiz count
-      const { count: quizCount } = await supabase
+      const { count: quizCount } = await db
         .from('quizzes')
         .select('*', { count: 'exact', head: true })
         .eq('user_id', user.id);
       
       // Get flashcard count
-      const { count: flashcardCount } = await supabase
+      const { count: flashcardCount } = await db
         .from('flashcard_sets')
         .select('*', { count: 'exact', head: true })
         .eq('user_id', user.id);
       
       // Get file count
-      const { count: fileCount } = await supabase
+      const { count: fileCount } = await db
         .from('files')
         .select('*', { count: 'exact', head: true })
         .eq('user_id', user.id);
@@ -162,10 +156,10 @@ router.get('/', requireAdminAuth, async (req, res) => {
 router.get('/:userId', requireAdminAuth, async (req, res) => {
   try {
     const { userId } = req.params;
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Get user profile
-    const { data: user, error } = await supabase
+    const { data: user, error } = await db
       .from('profiles')
       .select('*')
       .eq('id', userId)
@@ -184,10 +178,10 @@ router.get('/:userId', requireAdminAuth, async (req, res) => {
       { count: fileCount },
       { data: recentActivity }
     ] = await Promise.all([
-      supabase.from('quizzes').select('*', { count: 'exact', head: true }).eq('user_id', userId),
-      supabase.from('flashcard_sets').select('*', { count: 'exact', head: true }).eq('user_id', userId),
-      supabase.from('files').select('*', { count: 'exact', head: true }).eq('user_id', userId),
-      supabase.from('quiz_attempts').select('*').eq('user_id', userId).order('created_at', { ascending: false }).limit(10)
+      db.from('quizzes').select('*', { count: 'exact', head: true }).eq('user_id', userId),
+      db.from('flashcard_sets').select('*', { count: 'exact', head: true }).eq('user_id', userId),
+      db.from('files').select('*', { count: 'exact', head: true }).eq('user_id', userId),
+      db.from('quiz_attempts').select('*').eq('user_id', userId).order('created_at', { ascending: false }).limit(10)
     ]);
     
     res.json({
@@ -215,7 +209,7 @@ router.patch('/:userId', requireAdminAuth, async (req, res) => {
   try {
     const { userId } = req.params;
     const { is_active, name, email } = req.body;
-    const supabase = getSupabase();
+    const db = getDb();
     
     const updates = {};
     if (is_active !== undefined) updates.is_active = is_active;
@@ -224,7 +218,7 @@ router.patch('/:userId', requireAdminAuth, async (req, res) => {
     
     updates.updated_at = new Date().toISOString();
     
-    const { data: user, error } = await supabase
+    const { data: user, error } = await db
       .from('profiles')
       .update(updates)
       .eq('id', userId)
@@ -250,9 +244,9 @@ router.patch('/:userId', requireAdminAuth, async (req, res) => {
 router.post('/:userId/reset-limit', requireAdminAuth, async (req, res) => {
   try {
     const { userId } = req.params;
-    const supabase = getSupabase();
+    const db = getDb();
 
-    const { data: user, error: userError } = await supabase
+    const { data: user, error: userError } = await db
       .from('profiles')
       .select('email, cumulative_generation_count')
       .eq('id', userId)
@@ -262,7 +256,7 @@ router.post('/:userId/reset-limit', requireAdminAuth, async (req, res) => {
       return res.status(404).json({ error: { message: 'User not found' } });
     }
 
-    const { error } = await supabase
+    const { error } = await db
       .from('profiles')
       .update({ cumulative_generation_count: 0, daily_feature_usage: {}, last_request_date: null })
       .eq('id', userId);
@@ -288,10 +282,10 @@ router.post('/:userId/reset-password', requireAdminAuth, async (req, res) => {
       });
     }
     
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Check if user exists
-    const { data: user, error: userError } = await supabase
+    const { data: user, error: userError } = await db
       .from('profiles')
       .select('email')
       .eq('id', userId)
@@ -303,19 +297,39 @@ router.post('/:userId/reset-password', requireAdminAuth, async (req, res) => {
       });
     }
     
-    // Update password in auth.users table
-    const { data: authUser, error: authError } = await supabase
-      .from('users')
-      .update({
-        hashed_password: await bcrypt.hash(newPassword, 10),
-        updated_at: new Date().toISOString()
-      })
-      .eq('id', userId)
-      .select()
-      .single();
-    
-    if (authError) throw authError;
-    
+    // The password lives in the user's `credential` account row, hashed by the
+    // same function sign-in verifies with. Replacing it signs the user out
+    // everywhere, so whoever knew the old password loses access.
+    const { auth } = await import('../config/better-auth.config.js');
+    const authContext = await auth.$context;
+    const passwordHash = await authContext.password.hash(newPassword);
+
+    const found = await withTransaction(async (tx) => {
+      const account = await tx.query('SELECT id FROM "user" WHERE id = $1', [userId]);
+      if (account.rowCount === 0) return false;
+      const updated = await tx.query(
+        `UPDATE account SET password = $1, "updatedAt" = now()
+          WHERE "userId" = $2 AND "providerId" = 'credential'`,
+        [passwordHash, userId],
+      );
+      if (updated.rowCount === 0) {
+        // Signed up with Google/Apple only: give the account a password credential.
+        await tx.query(
+          `INSERT INTO account (id, "accountId", "providerId", "userId", password, "createdAt", "updatedAt")
+           VALUES ($1, $2, 'credential', $2, $3, now(), now())`,
+          [randomUUID(), userId, passwordHash],
+        );
+      }
+      await tx.query('DELETE FROM session WHERE "userId" = $1', [userId]);
+      return true;
+    });
+
+    if (!found) {
+      return res.status(404).json({
+        error: { message: 'User not found' }
+      });
+    }
+
     res.json({
       success: true,
       message: 'Password reset successfully',
@@ -333,10 +347,10 @@ router.post('/:userId/reset-password', requireAdminAuth, async (req, res) => {
 router.delete('/:userId', requireAdminAuth, async (req, res) => {
   try {
     const { userId } = req.params;
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Soft delete by setting is_active to false and adding deleted timestamp
-    const { data: user, error } = await supabase
+    const { data: user, error } = await db
       .from('profiles')
       .update({
         is_active: false,
@@ -385,7 +399,7 @@ function addDuration(baseDate, duration) {
 router.post('/upgrade', requireAdminAuth, async (req, res) => {
   try {
     const { userId, tier, duration, action = 'set' } = req.body;
-    const supabase = getSupabase();
+    const db = getDb();
 
     if (!userId || !tier) {
       return res.status(400).json({
@@ -428,7 +442,7 @@ router.post('/upgrade', requireAdminAuth, async (req, res) => {
       subscriptionEndDate = null;
     } else if (action === 'extend') {
       // Extend: fetch current expiration and add time from the later of (now, current expiration)
-      const { data: currentUser, error: fetchError } = await supabase
+      const { data: currentUser, error: fetchError } = await db
         .from('profiles')
         .select('subscription_end_date')
         .eq('id', userId)
@@ -456,7 +470,7 @@ router.post('/upgrade', requireAdminAuth, async (req, res) => {
     }
 
     // Update user's subscription tier
-    const { data: user, error } = await supabase
+    const { data: user, error } = await db
       .from('profiles')
       .update({
         subscription_tier: tier,
@@ -499,7 +513,7 @@ router.get('/:userId/activity', requireAdminAuth, async (req, res) => {
   try {
     const { userId } = req.params;
     const { limit = 50 } = req.query;
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Get various activities
     const [
@@ -507,19 +521,19 @@ router.get('/:userId/activity', requireAdminAuth, async (req, res) => {
       { data: flashcardSessions },
       { data: files }
     ] = await Promise.all([
-      supabase
+      db
         .from('quiz_attempts')
         .select('id, quiz_id, score, total_questions, created_at')
         .eq('user_id', userId)
         .order('created_at', { ascending: false })
         .limit(limit),
-      supabase
+      db
         .from('flashcard_sessions')
         .select('id, set_id, cards_studied, accuracy, created_at')
         .eq('user_id', userId)
         .order('created_at', { ascending: false })
         .limit(limit),
-      supabase
+      db
         .from('files')
         .select('id, filename, type, created_at')
         .eq('user_id', userId)

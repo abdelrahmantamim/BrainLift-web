@@ -1,18 +1,26 @@
 import zxcvbn from 'zxcvbn';
 import logger from './serverLogger.js';
 
-// Password policy configuration
+// Password policy configuration.
+//
+// Applied whenever a password is set by its owner after sign-up (change and
+// reset). It is deliberately about length and guessability rather than
+// character classes: composition rules push people towards "Password1!" and
+// make long passphrases fail, and a rule that is stricter here than at sign-up
+// would stop someone from changing a password they were allowed to create.
+// The zxcvbn estimate is reported (score, warnings) but only blocks a password
+// when minStrengthScore is raised above 0.
 const passwordPolicy = {
   minLength: 8,
   maxLength: 128,
-  requireUppercase: true,
-  requireLowercase: true,
-  requireNumbers: true,
-  requireSpecialChars: true,
-  minStrengthScore: 3, // zxcvbn score (0-4)
+  requireUppercase: false,
+  requireLowercase: false,
+  requireNumbers: false,
+  requireSpecialChars: false,
+  minStrengthScore: 0, // zxcvbn score (0-4)
   preventCommonPasswords: true,
   preventUserInfoInPassword: true,
-  preventRepeatingChars: 3,
+  preventRepeatingChars: 0, // 0 = off
   preventSequentialChars: 3,
   passwordHistory: 5, // Number of previous passwords to check
   maxAge: 90 * 24 * 60 * 60 * 1000, // 90 days in milliseconds
@@ -69,8 +77,8 @@ export const validatePassword = (password, userInfo = {}) => {
   // Check for common passwords
   if (passwordPolicy.preventCommonPasswords) {
     const lowerPassword = password.toLowerCase();
-    if (commonPasswords.some(common => lowerPassword.includes(common))) {
-      errors.push('Password is too common or contains common words');
+    if (commonPasswords.some(common => lowerPassword === common.toLowerCase())) {
+      errors.push('Password is too common');
     }
   }
 
@@ -82,7 +90,10 @@ export const validatePassword = (password, userInfo = {}) => {
       userInfo.firstName,
       userInfo.lastName,
       userInfo.name
-    ].filter(Boolean).map(field => field.toLowerCase());
+    ].filter(Boolean)
+      // The part before "@" is what people reuse; very short values would match by accident.
+      .flatMap(field => [field.toLowerCase(), field.toLowerCase().split('@')[0]])
+      .filter(field => field.length >= 4);
 
     for (const field of userFields) {
       if (field && password.toLowerCase().includes(field)) {

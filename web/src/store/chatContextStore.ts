@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type { UploadedFile } from '@/types/file.types';
+import { registerResettable } from './resetRegistry';
 
 interface ChatContextState {
   contextFiles: UploadedFile[];
@@ -23,3 +24,6 @@ export const useChatContextStore = create<ChatContextState>((set) => ({
   
   clearFiles: () => set({ contextFiles: [] }),
 }));
+
+// The attached files belong to whoever is signed in.
+registerResettable(() => useChatContextStore.getState().clearFiles());

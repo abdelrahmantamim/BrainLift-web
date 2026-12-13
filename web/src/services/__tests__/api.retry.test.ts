@@ -37,7 +37,9 @@ function makeAxiosError(status: number, data: unknown, url = '/some/endpoint') {
   return {
     isAxiosError: true,
     response: { status, data },
-    config: { url, _retry: false },
+    // A write: something the user asked for. (Reads are background work and
+    // never toast — see api.session.test.ts.)
+    config: { url, method: 'post', _retry: false },
     request: {},
     message: 'Request failed',
   };
@@ -54,6 +56,20 @@ describe('api.ts response interceptor — 503 bounded retry', () => {
   afterEach(() => {
     vi.useRealTimers();
     api.defaults.adapter = originalAdapter;
+  });
+
+  it('does not retry or toast a 503 that says a feature is not configured', async () => {
+    const rejected = getResponseErrorHandler();
+    const error = makeAxiosError(503, {
+      error: { message: 'AI features are not configured on this server.', code: 'AI_NOT_CONFIGURED' },
+    });
+    const adapterSpy = vi.fn();
+    api.defaults.adapter = adapterSpy;
+
+    await expect(rejected(error)).rejects.toBe(error);
+
+    expect(adapterSpy).not.toHaveBeenCalled();
+    expect(mockedToast.error).not.toHaveBeenCalled();
   });
 
   it('retries a 503 once, then resolves with the 200 from the retried request, waiting 500ms', async () => {
@@ -162,6 +178,6 @@ describe('api.ts response interceptor — 503 bounded retry', () => {
     // the `<= 2` guard) — this matches "max 2 retries, 3 attempts total".
     expect(rejection?.config?._retryCount503).toBe(3);
     expect(mockedToast.error).toHaveBeenCalledTimes(1);
-    expect(mockedToast.error).toHaveBeenCalledWith('Temporary server issue — please try again in a moment.');
+    expect(mockedToast.error).toHaveBeenCalledWith('BrainLift is having trouble right now. Please try again in a moment.');
   });
 });

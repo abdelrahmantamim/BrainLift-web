@@ -5,183 +5,97 @@ import type { Message, ChatSession, SendMessageRequest } from '@/types/chat.type
 import toast from 'react-hot-toast';
 import { checkAndGate, invalidateCache } from '@/utils/limits';
 
+type FileContext = SendMessageRequest['fileContext'];
+
+/** A conversation the server has not given an id yet. */
+const isUnsaved = (sessionId: string | null | undefined): boolean => !sessionId || sessionId.startsWith('temp-');
+
 export const useChat = (useStreaming = true) => {
   const queryClient = useQueryClient();
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
-  const [isStreaming, setIsStreaming] = useState(false);
+  const [isSending, setIsSending] = useState(false);
   const streamingMessageRef = useRef<string>('');
-  // Local state for pending messages (used when query is disabled for new chats)
+  // Messages of a conversation that has no id yet (its query is disabled).
   const [pendingMessages, setPendingMessages] = useState<Message[]>([]);
+  // Bumped whenever the student picks another conversation, so a reply that
+  // finishes afterwards does not pull the view back to the one they left.
+  const viewRef = useRef(0);
 
   // Fetch all sessions
-  const { data: sessions = [], isLoading: sessionsLoading } = useQuery({
+  const sessionsQuery = useQuery({
     queryKey: ['chat-sessions'],
     queryFn: chatService.getSessions,
     retry: 1,
   });
+  const sessions = sessionsQuery.data ?? [];
 
   // Fetch messages for selected session
-  const { data: fetchedMessages = [], isLoading: messagesLoading } = useQuery({
+  const messagesQuery = useQuery({
     queryKey: ['chat-messages', selectedSessionId],
-    queryFn: () => selectedSessionId ? chatService.getMessages(selectedSessionId) : Promise.resolve([]),
-    enabled: !!selectedSessionId && !selectedSessionId.startsWith('temp-'),
+    queryFn: () => (selectedSessionId ? chatService.getMessages(selectedSessionId) : Promise.resolve([])),
+    enabled: !isUnsaved(selectedSessionId),
     staleTime: 30000, // Don't refetch for 30s - prevents overwriting optimistic updates
+    refetchOnWindowFocus: false,
+    retry: 1,
   });
+  const fetchedMessages = messagesQuery.data ?? [];
 
-  // Combine fetched messages with pending messages (for new chats before session ID is assigned)
-  const messages = selectedSessionId && !selectedSessionId.startsWith('temp-')
-    ? fetchedMessages
-    : pendingMessages;
-
-  // Create new session
-  const createSessionMutation = useMutation({
-    mutationFn: (title?: string) => chatService.createSession(title),
-    onSuccess: (newSession) => {
-      queryClient.invalidateQueries({ queryKey: ['chat-sessions'] });
-      setSelectedSessionId(newSession.id);
-      toast.success('New chat created');
-    },
-    onError: () => {
-      toast.error('Failed to create new chat');
-    },
-  });
-
-  // Send message
-  const sendMessageMutation = useMutation({
-    mutationFn: (data: SendMessageRequest) => chatService.sendMessage(data),
-    onMutate: async (data) => {
-      // Optimistic update
-      const optimisticMessage: Message = {
-        id: `temp-user-${Date.now()}`,
-        content: data.message,
-        role: 'user',
-        timestamp: new Date().toISOString(),
-        sessionId: data.sessionId || selectedSessionId || '',
-      };
-      
-      // Add thinking message for AI
-      const thinkingMessage: Message = {
-        id: `temp-ai-thinking-${Date.now()}`,
-        content: '...',
-        role: 'assistant',
-        timestamp: new Date().toISOString(),
-        sessionId: data.sessionId || selectedSessionId || '',
-        metadata: { isThinking: true },
-      };
-
-      queryClient.setQueryData<Message[]>(
-        ['chat-messages', selectedSessionId],
-        (old = []) => [...old, optimisticMessage, thinkingMessage]
-      );
-
-      return { optimisticMessage, thinkingMessage };
-    },
-    onSuccess: (response, _variables, context) => {
-      const { message, conversationId } = response;
-      
-      // If we got a real conversation ID and were using a temp ID or no ID, update it
-      if ((selectedSessionId?.startsWith('temp-') || !selectedSessionId) && conversationId) {
-        // Update the session ID
-        setSelectedSessionId(conversationId);
-        
-        // Move messages to the new conversation ID
-        const currentMessages = queryClient.getQueryData<Message[]>(['chat-messages', selectedSessionId]) || [];
-        // Filter out thinking and optimistic messages
-        const filtered = currentMessages.filter(m => 
-          m.id !== context?.optimisticMessage.id && 
-          m.id !== context?.thinkingMessage.id
-        );
-        // Add the user message with the real conversation ID and the AI response
-        const userMessage: Message = {
-          ...context!.optimisticMessage,
-          sessionId: conversationId,
-          id: `user-${Date.now()}`,
-        };
-        queryClient.setQueryData<Message[]>(
-          ['chat-messages', conversationId],
-          [...filtered, userMessage, message]
-        );
-        
-        // Clear old temp messages if they exist
-        if (selectedSessionId) {
-          queryClient.removeQueries({ queryKey: ['chat-messages', selectedSessionId] });
-        }
-        
-        // For new conversations, refresh sessions after a delay to get the generated title
-        setTimeout(() => {
-          queryClient.invalidateQueries({ queryKey: ['chat-sessions'] });
-        }, 2000);
-      } else {
-        // Replace optimistic messages with real response
-        queryClient.setQueryData<Message[]>(
-          ['chat-messages', selectedSessionId],
-          (old = []) => {
-            // Remove thinking message and keep user message
-            const filtered = old.filter(m => 
-              m.id !== context?.thinkingMessage.id && 
-              m.id !== context?.optimisticMessage.id
-            );
-            const userMessage = old.find(m => m.id === context?.optimisticMessage.id);
-            if (userMessage) {
-              return [...filtered, { ...userMessage, id: `user-${Date.now()}` }, message];
-            }
-            return [...filtered, message];
-          }
-        );
-      }
-      
-      // Invalidate sessions to update message count
-      queryClient.invalidateQueries({ queryKey: ['chat-sessions'] });
-    },
-    onError: (_error, _variables, context) => {
-      // Remove optimistic messages on error
-      queryClient.setQueryData<Message[]>(
-        ['chat-messages', selectedSessionId],
-        (old = []) => old.filter(m => 
-          m.id !== context?.optimisticMessage.id && 
-          m.id !== context?.thinkingMessage.id
-        )
-      );
-      toast.error('Failed to send message');
-    },
-  });
+  const messages = isUnsaved(selectedSessionId) ? pendingMessages : fetchedMessages;
 
   // Delete session
   const deleteSessionMutation = useMutation({
     mutationFn: chatService.deleteSession,
     onSuccess: (_, deletedId) => {
       queryClient.invalidateQueries({ queryKey: ['chat-sessions'] });
+      queryClient.removeQueries({ queryKey: ['chat-messages', deletedId] });
       if (selectedSessionId === deletedId) {
         setSelectedSessionId(null);
       }
-      toast.success('Chat deleted');
+      toast.success('Conversation deleted');
     },
     onError: () => {
-      toast.error('Failed to delete chat');
+      toast.error('The conversation could not be deleted. Please try again.');
     },
   });
 
   const selectSession = useCallback((session: ChatSession) => {
+    viewRef.current += 1;
     setSelectedSessionId(session.id);
   }, []);
 
-  const sendMessageStreaming = useCallback(async (message: string, fileContext?: { id: string } | { type: 'multiple'; files: { id: string; name: string }[] }) => {
+  /** Starts an empty conversation. The server creates it with the first message. */
+  const createSession = useCallback(() => {
+    viewRef.current += 1;
+    setSelectedSessionId(null);
+    setPendingMessages([]);
+  }, []);
+
+  /**
+   * Sends one message and resolves to whether a reply arrived. On `false`
+   * nothing of the attempt is left in the conversation, so the caller can
+   * hand the text back to the student.
+   */
+  const deliver = useCallback(async (message: string, fileContext?: FileContext): Promise<boolean> => {
     const currentSessionId = selectedSessionId;
-    setIsStreaming(true);
+    const isNew = isUnsaved(currentSessionId);
+    const view = viewRef.current;
+    const stamp = Date.now();
+    let delivered = true;
+
+    setIsSending(true);
     streamingMessageRef.current = '';
 
-    // Add optimistic user message
     const userMessage: Message = {
-      id: `temp-user-${Date.now()}`,
+      id: `temp-user-${stamp}`,
       content: message,
       role: 'user',
       timestamp: new Date().toISOString(),
       sessionId: currentSessionId || '',
     };
 
-    // Add placeholder for streaming AI response
-    const streamingMessage: Message = {
-      id: `temp-ai-streaming-${Date.now()}`,
+    // Placeholder for the reply; shows as "Thinking…" until text arrives.
+    const replyPlaceholder: Message = {
+      id: `temp-ai-streaming-${stamp}`,
       content: '',
       role: 'assistant',
       timestamp: new Date().toISOString(),
@@ -189,208 +103,135 @@ export const useChat = (useStreaming = true) => {
       metadata: { isStreaming: true },
     };
 
-    // For new chats (no sessionId), use local state; for existing chats, use query cache
-    if (!currentSessionId || currentSessionId.startsWith('temp-')) {
-      setPendingMessages(prev => [...prev, userMessage, streamingMessage]);
-    } else {
-      queryClient.setQueryData<Message[]>(
-        ['chat-messages', currentSessionId],
-        (old = []) => [...old, userMessage, streamingMessage]
-      );
-    }
+    // A new conversation lives in local state, an existing one in the query cache.
+    const update = (change: (current: Message[]) => Message[]) => {
+      if (isNew) {
+        setPendingMessages(change);
+      } else {
+        queryClient.setQueryData<Message[]>(['chat-messages', currentSessionId], (old = []) => change(old));
+      }
+    };
+    const setReplyText = (content: string) =>
+      update((current) => current.map((entry) => (entry.id === replyPlaceholder.id ? { ...entry, content } : entry)));
 
-    try {
-      await chatService.sendMessageStream(
-        {
+    /** Puts the finished exchange where the conversation now lives. */
+    const finish = (reply: Message, conversationId: string | undefined) => {
+      const targetSessionId = conversationId || currentSessionId || '';
+      const sentMessage: Message = { ...userMessage, sessionId: targetSessionId };
+      const finalReply: Message = { ...reply, sessionId: targetSessionId };
+
+      if (isNew) {
+        queryClient.setQueryData<Message[]>(['chat-messages', targetSessionId], [sentMessage, finalReply]);
+        if (viewRef.current === view) {
+          setPendingMessages([]);
+          if (targetSessionId) setSelectedSessionId(targetSessionId);
+        }
+      } else {
+        queryClient.setQueryData<Message[]>(['chat-messages', targetSessionId], (old = []) => {
+          const kept = old.filter((entry) => entry.id !== replyPlaceholder.id && entry.id !== userMessage.id);
+          return [...kept, sentMessage, finalReply];
+        });
+      }
+
+      // A new conversation gets its title a few seconds after the first reply.
+      setTimeout(() => {
+        queryClient.invalidateQueries({ queryKey: ['chat-sessions'] });
+      }, isNew ? 5000 : 0);
+    };
+
+    const sendWithoutStreaming = async () => {
+      try {
+        const response = await chatService.sendMessage({
           message,
           sessionId: currentSessionId || undefined,
           fileContext,
-        },
-        // onChunk - update the streaming message content
-        (chunk) => {
-          streamingMessageRef.current += chunk;
+        });
+        finish(response.message, response.conversationId);
+      } catch {
+        delivered = false;
+        update((current) => current.filter((entry) => entry.id !== userMessage.id && entry.id !== replyPlaceholder.id));
+        toast.error('Your message could not be sent. Please try again.');
+      }
+    };
 
-          // Update the correct state based on whether we have a session ID
-          if (!currentSessionId || currentSessionId.startsWith('temp-')) {
-            setPendingMessages(prev => prev.map(msg => {
-              if (msg.metadata?.isStreaming) {
-                return { ...msg, content: streamingMessageRef.current };
-              }
-              return msg;
-            }));
-          } else {
-            queryClient.setQueryData<Message[]>(
-              ['chat-messages', currentSessionId],
-              (old = []) => old.map(msg => {
-                if (msg.metadata?.isStreaming) {
-                  return { ...msg, content: streamingMessageRef.current };
-                }
-                return msg;
-              })
+    update((current) => [...current, userMessage, replyPlaceholder]);
+
+    try {
+      if (!useStreaming) {
+        await sendWithoutStreaming();
+      } else {
+        await chatService.sendMessageStream(
+          {
+            message,
+            sessionId: currentSessionId || undefined,
+            fileContext,
+          },
+          (chunk) => {
+            streamingMessageRef.current += chunk;
+            setReplyText(streamingMessageRef.current);
+          },
+          (fullContent, conversationId) => {
+            streamingMessageRef.current = '';
+            finish(
+              {
+                id: `msg-${Date.now()}`,
+                content: fullContent,
+                role: 'assistant',
+                timestamp: new Date().toISOString(),
+                sessionId: conversationId || currentSessionId || '',
+              },
+              conversationId,
             );
-          }
-        },
-        // onDone - finalize the message
-        (fullContent, conversationId) => {
-          setIsStreaming(false);
-          streamingMessageRef.current = '';
-
-          // Replace streaming message with final message
-          const finalMessage: Message = {
-            id: `msg-${Date.now()}`,
-            content: fullContent,
-            role: 'assistant',
-            timestamp: new Date().toISOString(),
-            sessionId: conversationId || currentSessionId || '',
-          };
-
-          const targetSessionId = conversationId || currentSessionId;
-
-          // Get messages from the appropriate source
-          let existingMessages: Message[];
-          if (!currentSessionId || currentSessionId.startsWith('temp-')) {
-            // New chat - use userMessage directly (pendingMessages would be stale in this closure)
-            existingMessages = [userMessage];
-          } else {
-            // Existing chat - get from query cache
-            existingMessages = queryClient.getQueryData<Message[]>(['chat-messages', currentSessionId]) || [];
-          }
-
-          // Filter out streaming message and add final AI message
-          const filteredMessages = existingMessages.filter(m => !m.metadata?.isStreaming);
-          const updatedMessages = [...filteredMessages, finalMessage];
-
-          // Update the query cache with final messages
-          queryClient.setQueryData<Message[]>(
-            ['chat-messages', targetSessionId],
-            updatedMessages
-          );
-
-          // Clear pending messages now that we have a real session ID
-          if (!currentSessionId || currentSessionId.startsWith('temp-')) {
-            setPendingMessages([]);
-          }
-
-          // Clean up old cache key if different
-          if (currentSessionId && conversationId && conversationId !== currentSessionId) {
-            queryClient.removeQueries({ queryKey: ['chat-messages', currentSessionId] });
-          }
-
-          // Update session ID if new
-          if (conversationId && (!currentSessionId || currentSessionId.startsWith('temp-'))) {
-            setSelectedSessionId(conversationId);
-          }
-
-          // Refresh sessions to get new title (5s delay to allow for title generation)
-          setTimeout(() => {
-            queryClient.invalidateQueries({ queryKey: ['chat-sessions'] });
-          }, 5000);
-        },
-        // onError - fall back to non-streaming
-        async (error) => {
-          console.error('[useChat] Streaming failed, falling back to regular:', error);
-          setIsStreaming(false);
-          streamingMessageRef.current = '';
-
-          // Remove streaming message but keep user message
-          queryClient.setQueryData<Message[]>(
-            ['chat-messages', currentSessionId],
-            (old = []) => old.filter(m => !m.metadata?.isStreaming)
-          );
-
-          // Fall back to non-streaming
-          try {
-            const response = await chatService.sendMessage({
-              message,
-              sessionId: currentSessionId || undefined,
-              fileContext,
-            });
-
-            const { message: aiMessage, conversationId } = response;
-
-            if (conversationId && (!currentSessionId || currentSessionId.startsWith('temp-'))) {
-              setSelectedSessionId(conversationId);
-            }
-
-            queryClient.setQueryData<Message[]>(
-              ['chat-messages', conversationId || currentSessionId],
-              (old = []) => [...old.filter(m => m.id !== userMessage.id), { ...userMessage, sessionId: conversationId || currentSessionId || '' }, aiMessage]
-            );
-
-            queryClient.invalidateQueries({ queryKey: ['chat-sessions'] });
-          } catch (fallbackError) {
-            console.error('[useChat] Fallback also failed:', fallbackError);
-            queryClient.setQueryData<Message[]>(
-              ['chat-messages', currentSessionId],
-              (old = []) => old.filter(m => m.id !== userMessage.id)
-            );
-            toast.error('Failed to send message');
-          }
-        },
-        // onRetry - reset streaming content for new attempt
-        (attempt) => {
-          console.log('[useChat] Server retrying, attempt:', attempt);
-          streamingMessageRef.current = '';
-          // Update UI to show empty streaming message (reset)
-          if (!currentSessionId || currentSessionId.startsWith('temp-')) {
-            setPendingMessages(prev => prev.map(msg => {
-              if (msg.metadata?.isStreaming) {
-                return { ...msg, content: '' };
-              }
-              return msg;
-            }));
-          } else {
-            queryClient.setQueryData<Message[]>(
-              ['chat-messages', currentSessionId],
-              (old = []) => old.map(msg => {
-                if (msg.metadata?.isStreaming) {
-                  return { ...msg, content: '' };
-                }
-                return msg;
-              })
-            );
-          }
-        }
-      );
-    } catch (e) {
-      console.error('[useChat] Streaming exception:', e);
-      setIsStreaming(false);
-      toast.error('Failed to send message');
-    }
-  }, [selectedSessionId, queryClient]);
-
-  const sendMessage = useCallback(async (message: string, fileContext?: { id: string } | { type: 'multiple'; files: { id: string; name: string }[] }) => {
-    if (!(await checkAndGate('chat', 'chat_send'))) return;
-
-    // Use streaming by default
-    if (useStreaming) {
-      await sendMessageStreaming(message, fileContext);
-      invalidateCache();
-      return;
+          },
+          // Streaming did not work: ask again for the whole reply in one piece.
+          async () => {
+            streamingMessageRef.current = '';
+            setReplyText('');
+            await sendWithoutStreaming();
+          },
+          // The server is starting its reply over.
+          () => {
+            streamingMessageRef.current = '';
+            setReplyText('');
+          },
+        );
+      }
+    } catch {
+      delivered = false;
+      update((current) => current.filter((entry) => entry.id !== userMessage.id && entry.id !== replyPlaceholder.id));
+      toast.error('Your message could not be sent. Please try again.');
+    } finally {
+      setIsSending(false);
     }
 
-    // Fallback to non-streaming
-    const currentSessionId = selectedSessionId;
-    console.log('[useChat] Sending message with sessionId:', currentSessionId);
+    return delivered;
+  }, [selectedSessionId, queryClient, useStreaming]);
 
-    await sendMessageMutation.mutateAsync({
-      message,
-      sessionId: currentSessionId || undefined,
-      fileContext,
-    });
+  const sendMessage = useCallback(async (message: string, fileContext?: FileContext): Promise<boolean> => {
+    if (!(await checkAndGate('chat', 'chat_send'))) return false;
+    const delivered = await deliver(message, fileContext);
     invalidateCache();
-  }, [selectedSessionId, sendMessageMutation, useStreaming, sendMessageStreaming]);
+    return delivered;
+  }, [deliver]);
 
   return {
     sessions,
     messages,
     selectedSessionId,
     selectedSession: sessions.find(s => s.id === selectedSessionId),
-    isLoading: sessionsLoading || messagesLoading,
-    isSending: sendMessageMutation.isPending || isStreaming,
-    isStreaming,
+    isLoading: sessionsQuery.isLoading || messagesQuery.isLoading,
+    /** The history could not be fetched and there is no earlier copy to show. */
+    sessionsError: sessionsQuery.isError && sessions.length === 0,
+    /** The open conversation could not be fetched and there is no earlier copy to show. */
+    messagesError: !isUnsaved(selectedSessionId) && messagesQuery.isError && fetchedMessages.length === 0,
+    /** The open conversation has not been fetched yet (also while offline, when it cannot be). */
+    isLoadingMessages: !isUnsaved(selectedSessionId) && messagesQuery.isPending,
+    refetchSessions: sessionsQuery.refetch,
+    refetchMessages: messagesQuery.refetch,
+    isSending,
+    isStreaming: isSending,
     selectSession,
-    createSession: createSessionMutation.mutate,
+    createSession,
     sendMessage,
     deleteSession: deleteSessionMutation.mutate,
   };

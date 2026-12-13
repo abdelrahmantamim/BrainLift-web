@@ -1,20 +1,36 @@
 import React, { useEffect, useState } from 'react';
-import { Navigate, Outlet } from 'react-router-dom';
+import { Navigate, Outlet, useLocation } from 'react-router-dom';
 import { useAuthStore } from '@/store/authStore';
+import { needsStudyLevel } from '@/services/auth.service';
 import { useFeatureFlags } from '@/hooks/useFeatureFlags';
+import { rememberIntendedPath } from '@/lib/authNavigation';
 import { Lock } from 'lucide-react';
 import { BrainLifting } from '@/components/common/BrainLifting';
 import BrainLiftLogo from '@/assets/brainlift-liftlogo.png';
 import { PaywallScreen } from '@/pages/PaywallScreen';
+import { AuthNotice } from '@/components/auth/AuthNotice';
 
-export const ProtectedRoute: React.FC = () => {
+interface ProtectedRouteProps {
+  /**
+   * For the profile-completion step itself: requires a signed-in user but
+   * skips the study-level redirect and the paywall.
+   */
+  onboarding?: boolean;
+}
+
+export const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ onboarding = false }) => {
+  const location = useLocation();
   const isAuthenticated = useAuthStore((state) => state.isAuthenticated);
+  const isCheckingAuth = useAuthStore((state) => state.isCheckingAuth);
+  const signOutReason = useAuthStore((state) => state.signOutReason);
+  const user = useAuthStore((state) => state.user);
   const tier = useAuthStore((state) => state.tier);
   const refreshTier = useAuthStore((state) => state.refreshTier);
   const { isWebLoginEnabled, isLoading: isCheckingFlags } = useFeatureFlags();
   const [tierLoaded, setTierLoaded] = useState(tier !== null);
 
-  // Ensure we have the latest tier before deciding paywall vs app.
+  // Ensure we have a tier before deciding paywall vs app. A tier remembered
+  // from an earlier visit counts, so an offline start does not wait here.
   useEffect(() => {
     if (!isAuthenticated) return;
     if (tier !== null) {
@@ -23,6 +39,15 @@ export const ProtectedRoute: React.FC = () => {
     }
     refreshTier().finally(() => setTierLoaded(true));
   }, [isAuthenticated, tier, refreshTier]);
+
+  // Only a start with nothing stored waits here (briefly) for the server.
+  if (isCheckingAuth && !isAuthenticated) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-pg-cream">
+        <BrainLifting message="Loading..." size="sm" />
+      </div>
+    );
+  }
 
   if (isCheckingFlags) {
     return (
@@ -57,8 +82,37 @@ export const ProtectedRoute: React.FC = () => {
     );
   }
 
+  const here = `${location.pathname}${location.search}${location.hash}`;
+
   if (!isAuthenticated) {
-    return <Navigate to="/auth/login" replace />;
+    // After a deliberate sign-out the next person starts fresh; in every
+    // other case (first visit, expired session) signing in returns here.
+    if (signOutReason === 'user') {
+      return <Navigate to="/auth/login" replace />;
+    }
+    rememberIntendedPath(here);
+    return <Navigate to="/auth/login" replace state={{ from: here }} />;
+  }
+
+  if (onboarding) {
+    return (
+      <>
+        <AuthNotice />
+        <Outlet />
+      </>
+    );
+  }
+
+  // New Google/Apple accounts are asked for their study level once, before
+  // anything else, wherever in the app they try to go.
+  if (needsStudyLevel(user)) {
+    return (
+      <Navigate
+        to={`/auth/complete-profile?next=${encodeURIComponent(here)}`}
+        replace
+        state={{ next: here }}
+      />
+    );
   }
 
   // Block until we know the tier — prevents flashing the dashboard before showing paywall.
@@ -75,8 +129,18 @@ export const ProtectedRoute: React.FC = () => {
   // enforces the paywall regardless (402 → refreshTier → re-render here), and
   // failing closed would flash the paywall at paying users on a network blip.
   if (tier === 'free') {
-    return <PaywallScreen />;
+    return (
+      <>
+        <AuthNotice />
+        <PaywallScreen />
+      </>
+    );
   }
 
-  return <Outlet />;
+  return (
+    <>
+      <AuthNotice />
+      <Outlet />
+    </>
+  );
 };

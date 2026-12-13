@@ -1,31 +1,76 @@
 import express from 'express';
-import { getSupabase } from '../config/services.config.js';
+import { getDb } from '../config/services.config.js';
+import { query } from '../db/index.js';
+import { awardXpOnce, XP_AWARDS } from '../services/activityTracking.service.js';
 import logger from '../utils/serverLogger.js';
+import { StudyError, sendStudyError } from '../utils/studyErrors.js';
 
 const router = express.Router();
 
-// XP award amounts matching the plan
-const XP_AWARDS = {
-  quiz: 50,
-  perfect_quiz: 100,
-  flashcard: 30,
-  chat: 20,
-  upload: 25,
-  daily_login: 10,
-  daily_quests: 50,
-  signup_bonus: 10,
-  streak_bonus_7: 50,
-  streak_bonus_30: 150,
-  streak_bonus_100: 500,
-};
+// XP for these is granted by the server at the moment the activity itself is
+// recorded (a quiz attempt, a completed flashcard session, a chat, an upload).
+// A client asking for it again is told it has already been awarded.
+const AWARDED_WITH_THE_ACTIVITY = new Set(['quiz', 'perfect_quiz', 'flashcard', 'chat', 'upload']);
+const STREAK_BONUS_DAYS = [7, 30, 100];
+
+const todayUtc = () => new Date().toISOString().split('T')[0];
+
+/**
+ * What a client may claim, and what the server checks before granting it.
+ * The amount always comes from XP_AWARDS and the source id (which is what
+ * makes a claim count once) is always built here, never taken on trust.
+ */
+async function resolveClaim(userId, sourceType, sourceId) {
+  switch (sourceType) {
+    case 'daily_login': {
+      const date = todayUtc();
+      return { amount: XP_AWARDS.daily_login, reason: 'Daily login bonus', sourceId: date, metadata: { date } };
+    }
+    case 'daily_quests': {
+      const date = todayUtc();
+      const { rows } = await query(
+        'SELECT is_completed FROM user_daily_goals WHERE user_id = $1 AND goal_date = $2::date',
+        [userId, date],
+      );
+      if (!rows[0]?.is_completed) {
+        throw new StudyError(409, 'NOT_ELIGIBLE', "Today's daily quests are not complete yet");
+      }
+      return { amount: XP_AWARDS.daily_quests, reason: 'Completed all daily quests', sourceId: date, metadata: { date } };
+    }
+    case 'signup_bonus':
+      return { amount: XP_AWARDS.signup_bonus, reason: 'Welcome bonus', sourceId: 'signup', metadata: {} };
+    case 'streak_bonus': {
+      const days = Number(sourceId);
+      if (!STREAK_BONUS_DAYS.includes(days)) {
+        throw new StudyError(400, 'INVALID_SOURCE_ID', `sourceId must be the streak length being claimed: ${STREAK_BONUS_DAYS.join(', ')}`);
+      }
+      const { rows } = await query('SELECT calculate_user_streak($1) AS streak', [userId]);
+      if ((rows[0]?.streak || 0) < days) {
+        throw new StudyError(409, 'NOT_ELIGIBLE', `A ${days}-day streak has not been reached yet`);
+      }
+      return { amount: XP_AWARDS[`streak_bonus_${days}`], reason: `${days}-day streak bonus`, sourceId: String(days), metadata: { days } };
+    }
+    default:
+      throw new StudyError(400, 'INVALID_SOURCE_TYPE', 'Invalid sourceType');
+  }
+}
+
+async function currentXp(userId) {
+  const { rows } = await query('SELECT total_xp, current_level, level_name FROM profiles WHERE id = $1', [userId]);
+  return {
+    totalXP: rows[0]?.total_xp || 0,
+    level: rows[0]?.current_level || 1,
+    levelName: rows[0]?.level_name || 'Curious Learner',
+  };
+}
 
 // GET /api/xp/profile - Get user's XP profile
 router.get('/profile', async (req, res) => {
   try {
     const userId = req.userId;
-    const supabase = getSupabase();
+    const db = getDb();
 
-    const { data: profile, error } = await supabase
+    const { data: profile, error } = await db
       .from('profiles')
       .select('total_xp, current_level, level_name, study_streak')
       .eq('id', userId)
@@ -60,72 +105,53 @@ router.get('/profile', async (req, res) => {
   }
 });
 
-// POST /api/xp/award - Award XP to user
+// POST /api/xp/award - Claim XP for something the server can check.
+// Body: { sourceType, sourceId? }. `amount`, `reason` and `metadata` from older
+// clients are ignored: the server decides all three.
 router.post('/award', async (req, res) => {
   try {
     const userId = req.userId;
-    const supabase = getSupabase();
-    const { amount, reason, sourceType, sourceId, metadata } = req.body;
+    const { sourceType } = req.body || {};
+    const rawSourceId = req.body?.sourceId;
+    const sourceId = typeof rawSourceId === 'number' ? String(rawSourceId) : rawSourceId;
 
-    if (!amount || !reason || !sourceType) {
-      return res.status(400).json({ error: { message: 'amount, reason, and sourceType are required' } });
+    if (typeof sourceType !== 'string' || !sourceType) {
+      throw new StudyError(400, 'SOURCE_TYPE_REQUIRED', 'sourceType is required');
+    }
+    if (sourceId !== undefined && sourceId !== null && (typeof sourceId !== 'string' || !sourceId || sourceId.length > 120)) {
+      throw new StudyError(400, 'INVALID_SOURCE_ID', 'sourceId must be a short text id');
     }
 
-    // Validate sourceType
-    const validSourceTypes = ['quiz', 'flashcard', 'chat', 'upload', 'daily_login', 'daily_quests', 'achievement', 'streak_bonus', 'signup_bonus', 'perfect_quiz'];
-    if (!validSourceTypes.includes(sourceType)) {
-      return res.status(400).json({ error: { message: 'Invalid sourceType' } });
-    }
-
-    // Prevent duplicate daily_login awards
-    if (sourceType === 'daily_login') {
-      const today = new Date().toISOString().split('T')[0];
-      const { data: existing } = await supabase
-        .from('xp_transactions')
-        .select('id')
-        .eq('user_id', userId)
-        .eq('source_type', 'daily_login')
-        .gte('created_at', `${today}T00:00:00Z`)
-        .lt('created_at', `${today}T23:59:59Z`)
-        .limit(1);
-
-      if (existing && existing.length > 0) {
-        return res.json({
-          success: true,
-          alreadyAwarded: true,
-          message: 'Daily login XP already awarded today',
-        });
+    if (AWARDED_WITH_THE_ACTIVITY.has(sourceType)) {
+      if (!sourceId) {
+        throw new StudyError(400, 'SOURCE_ID_REQUIRED', 'sourceId is required');
       }
+      return res.json({
+        success: true,
+        alreadyAwarded: true,
+        xpAwarded: 0,
+        ...(await currentXp(userId)),
+        levelChanged: false,
+        message: 'XP for this activity is awarded when the activity is recorded',
+      });
     }
 
-    // Award XP using database function
-    const { data, error } = await supabase.rpc('award_xp', {
-      p_user_id: userId,
-      p_amount: Math.max(0, Math.round(amount)),
-      p_reason: reason,
-      p_source_type: sourceType,
-      p_source_id: sourceId || null,
-      p_metadata: metadata || {},
-    });
-
-    if (error) {
-      logger.error('XP', 'Error awarding XP:', error);
-      return res.status(500).json({ error: { message: 'Failed to award XP' } });
-    }
-
-    const result = data?.[0] || {};
+    const claim = await resolveClaim(userId, sourceType, sourceId);
+    const award = await awardXpOnce({ userId, sourceType, ...claim });
 
     res.json({
       success: true,
-      xpAwarded: amount,
-      totalXP: result.new_total_xp || 0,
-      level: result.new_level || 1,
-      levelName: result.new_level_name || 'Curious Learner',
-      levelChanged: result.level_changed || false,
+      alreadyAwarded: !award.awarded,
+      xpAwarded: award.amount,
+      totalXP: award.totalXP || 0,
+      level: award.level || 1,
+      levelName: award.levelName || 'Curious Learner',
+      levelChanged: award.levelChanged || false,
+      ...(award.awarded ? {} : { message: 'This XP has already been awarded' }),
     });
   } catch (error) {
-    logger.error('XP', 'Error in /award:', error);
-    res.status(500).json({ error: { message: 'Internal server error' } });
+    if (!(error instanceof StudyError)) logger.error('XP', 'Error in /award:', error);
+    sendStudyError(res, error);
   }
 });
 
@@ -133,10 +159,10 @@ router.post('/award', async (req, res) => {
 router.get('/history', async (req, res) => {
   try {
     const userId = req.userId;
-    const supabase = getSupabase();
+    const db = getDb();
     const { limit = 20, offset = 0 } = req.query;
 
-    const { data: transactions, error, count } = await supabase
+    const { data: transactions, error, count } = await db
       .from('xp_transactions')
       .select('*', { count: 'exact' })
       .eq('user_id', userId)
@@ -175,10 +201,10 @@ router.get('/history', async (req, res) => {
 router.get('/leaderboard', async (req, res) => {
   try {
     const userId = req.userId;
-    const supabase = getSupabase();
+    const db = getDb();
     const { limit = 10 } = req.query;
 
-    const { data: leaders, error } = await supabase
+    const { data: leaders, error } = await db
       .from('profiles')
       .select('id, full_name, avatar_url, total_xp, current_level, level_name')
       .order('total_xp', { ascending: false })
@@ -190,7 +216,7 @@ router.get('/leaderboard', async (req, res) => {
     }
 
     // Find current user's rank
-    const { count: userRank } = await supabase
+    const { count: userRank } = await db
       .from('profiles')
       .select('id', { count: 'exact', head: true })
       .gt('total_xp', leaders?.find(l => l.id === userId)?.total_xp || 0);
@@ -218,9 +244,9 @@ router.get('/leaderboard', async (req, res) => {
 router.get('/achievements', async (req, res) => {
   try {
     const userId = req.userId;
-    const supabase = getSupabase();
+    const db = getDb();
 
-    const { data: achievements, error } = await supabase
+    const { data: achievements, error } = await db
       .from('user_achievements')
       .select('*')
       .eq('user_id', userId)
@@ -283,20 +309,19 @@ router.get('/achievements', async (req, res) => {
 router.post('/daily-login', async (req, res) => {
   try {
     const userId = req.userId;
-    const supabase = getSupabase();
-    const today = new Date().toISOString().split('T')[0];
+    const today = todayUtc();
 
-    // Check if already claimed today
-    const { data: existing } = await supabase
-      .from('xp_transactions')
-      .select('id')
-      .eq('user_id', userId)
-      .eq('source_type', 'daily_login')
-      .gte('created_at', `${today}T00:00:00Z`)
-      .lt('created_at', `${today}T23:59:59Z`)
-      .limit(1);
+    // Once per UTC day: the date is the award's source id.
+    const award = await awardXpOnce({
+      userId,
+      amount: XP_AWARDS.daily_login,
+      reason: 'Daily login bonus',
+      sourceType: 'daily_login',
+      sourceId: today,
+      metadata: { date: today },
+    });
 
-    if (existing && existing.length > 0) {
+    if (!award.awarded) {
       return res.json({
         success: true,
         alreadyClaimed: true,
@@ -304,35 +329,18 @@ router.post('/daily-login', async (req, res) => {
       });
     }
 
-    // Award daily login XP
-    const { data, error } = await supabase.rpc('award_xp', {
-      p_user_id: userId,
-      p_amount: XP_AWARDS.daily_login,
-      p_reason: 'Daily login bonus',
-      p_source_type: 'daily_login',
-      p_source_id: today,
-      p_metadata: { date: today },
-    });
-
-    if (error) {
-      logger.error('XP', 'Error awarding daily login XP:', error);
-      return res.status(500).json({ error: { message: 'Failed to award daily login XP' } });
-    }
-
-    const result = data?.[0] || {};
-
     res.json({
       success: true,
       alreadyClaimed: false,
-      xpAwarded: XP_AWARDS.daily_login,
-      totalXP: result.new_total_xp || 0,
-      level: result.new_level || 1,
-      levelName: result.new_level_name || 'Curious Learner',
-      levelChanged: result.level_changed || false,
+      xpAwarded: award.amount,
+      totalXP: award.totalXP || 0,
+      level: award.level || 1,
+      levelName: award.levelName || 'Curious Learner',
+      levelChanged: award.levelChanged || false,
     });
   } catch (error) {
     logger.error('XP', 'Error in /daily-login:', error);
-    res.status(500).json({ error: { message: 'Internal server error' } });
+    sendStudyError(res, error);
   }
 });
 

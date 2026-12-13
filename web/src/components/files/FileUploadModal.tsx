@@ -1,11 +1,9 @@
 import React, { useCallback, useState } from 'react';
-import { X, Upload, File, AlertCircle, CheckCircle, Loader2 } from 'lucide-react';
+import { X, Upload, File, Loader2, WifiOff } from 'lucide-react';
 import { cn } from '@/lib/utils';
-import type { FileUploadProgress } from '@/types/file.types';
-import { fileService } from '@/services/file.service';
-import { useQueryClient } from '@tanstack/react-query';
 import toast from 'react-hot-toast';
-import { checkAndGate, invalidateCache } from '@/utils/limits';
+import { sync, useOnline } from '@/sync';
+import { checkAndGate } from '@/utils/limits';
 
 interface FileUploadModalProps {
   isOpen: boolean;
@@ -35,8 +33,9 @@ export const FileUploadModal: React.FC<FileUploadModalProps> = ({
 }) => {
   const [isDragging, setIsDragging] = useState(false);
   const [files, setFiles] = useState<File[]>([]);
-  const [uploadProgress, setUploadProgress] = useState<Record<string, FileUploadProgress>>({});
+  // True only while the chosen files are being written to this device.
   const [isUploading, setIsUploading] = useState(false);
+  const online = useOnline();
 
   const validateFile = (file: File): string | null => {
     if (file.size > MAX_FILE_SIZE) {
@@ -98,50 +97,37 @@ export const FileUploadModal: React.FC<FileUploadModalProps> = ({
     setFiles((prev) => prev.filter((_, i) => i !== index));
   };
 
-  const queryClient = useQueryClient();
-
   const handleUpload = async () => {
     if (files.length === 0) return;
-    if (!(await checkAndGate('file_upload', 'file_upload'))) return;
+    // The allowance can only be checked with a connection; offline the server
+    // decides when the file is sent, and a refusal shows on the queued file.
+    if (online && !(await checkAndGate('file_upload', 'file_upload'))) return;
 
     setIsUploading(true);
-    const progressMap: Record<string, FileUploadProgress> = {};
-
     try {
-      await fileService.uploadMultipleFiles(
-        files,
-        folderId,
-        (fileName, progress) => {
-          progressMap[fileName] = {
-            fileId: fileName,
-            fileName,
-            progress,
-            status: progress === 100 ? 'processing' : 'uploading',
-          };
-          setUploadProgress({ ...progressMap });
-        }
-      );
-
-      invalidateCache();
-      toast.success(`Successfully uploaded ${files.length} file(s)`);
-      // Invalidate files query to refresh the list
-      queryClient.invalidateQueries({ queryKey: ['files'] });
-      onUploadComplete();
-      onClose();
-    } catch {
-      toast.error('Failed to upload files');
-      console.error('Upload error:');
-    } finally {
+      // Stored on this device first; the queue sends them (now, or when the connection returns).
+      await sync.uploads.enqueue(files, { folderId: folderId ?? null });
+    } catch (error) {
+      toast.error(error instanceof Error && error.message ? error.message : "Couldn't save the files on this device");
       setIsUploading(false);
-      setFiles([]);
-      setUploadProgress({});
+      return;
     }
+    const count = `${files.length} file${files.length !== 1 ? 's' : ''}`;
+    toast.success(
+      online
+        ? `${count} added — uploading now`
+        : `${count} saved on this device — ${files.length !== 1 ? 'they' : 'it'} will upload when you're back online`,
+    );
+    setIsUploading(false);
+    setFiles([]);
+    onUploadComplete();
+    onClose();
   };
 
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
+    <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4" data-testid="file-upload-modal">
       <div className="pg-card shadow-clay-teal max-w-2xl w-full max-h-[90vh] overflow-hidden flex flex-col">
         {/* Header */}
         <div className="flex items-center justify-between p-6 border-b border-pg-navy/20">
@@ -157,6 +143,16 @@ export const FileUploadModal: React.FC<FileUploadModalProps> = ({
 
         {/* Content */}
         <div className="flex-1 overflow-y-auto p-6">
+          {!online && (
+            <p
+              className="mb-4 flex items-start gap-2 p-3 rounded-lg bg-pg-yellow/20 border-2 border-pg-navy/20 text-sm text-pg-text"
+              data-testid="file-upload-offline-note"
+            >
+              <WifiOff className="w-4 h-4 mt-0.5 flex-shrink-0" />
+              <span>You're offline. Files you choose are saved on this device and upload when you're back online.</span>
+            </p>
+          )}
+
           {/* Drop Zone */}
           <div
             onDragOver={handleDragOver}
@@ -183,6 +179,7 @@ export const FileUploadModal: React.FC<FileUploadModalProps> = ({
               onChange={handleFileSelect}
               className="hidden"
               id="file-input"
+              data-testid="file-upload-input"
               disabled={isUploading}
             />
             <label
@@ -197,69 +194,29 @@ export const FileUploadModal: React.FC<FileUploadModalProps> = ({
           {files.length > 0 && (
             <div className="mt-6 space-y-3">
               <h3 className="font-medium mb-3 text-pg-text">Selected Files ({files.length})</h3>
-              {files.map((file, index) => {
-                const progress = uploadProgress[file.name];
-                return (
-                  <div
-                    key={index}
-                    className="flex items-center gap-3 p-3 bg-pg-navy/5 rounded-lg"
-                  >
-                    <File className="w-5 h-5 text-purple-400 flex-shrink-0" />
-                    <div className="flex-1 min-w-0">
-                      <p className="font-medium truncate text-pg-text">{file.name}</p>
-                      <p className="text-sm text-pg-text-secondary">
-                        {(file.size / 1024 / 1024).toFixed(2)} MB
-                      </p>
-                      {progress && (
-                        <div className="mt-2">
-                          <div className="flex items-center gap-2 text-sm text-pg-text">
-                            {progress.status === 'uploading' && (
-                              <>
-                                <Loader2 className="w-4 h-4 animate-spin" />
-                                <span>Uploading... {progress.progress}%</span>
-                              </>
-                            )}
-                            {progress.status === 'processing' && (
-                              <>
-                                <Loader2 className="w-4 h-4 animate-spin" />
-                                <span>Processing...</span>
-                              </>
-                            )}
-                            {progress.status === 'completed' && (
-                              <>
-                                <CheckCircle className="w-4 h-4 text-green-500" />
-                                <span>Completed</span>
-                              </>
-                            )}
-                            {progress.status === 'failed' && (
-                              <>
-                                <AlertCircle className="w-4 h-4 text-pg-coral" />
-                                <span>Failed</span>
-                              </>
-                            )}
-                          </div>
-                          {progress.status === 'uploading' && (
-                            <div className="w-full bg-pg-navy/10 rounded-full h-2 mt-1">
-                              <div
-                                className="bg-purple-500 h-2 rounded-full transition-all duration-300"
-                                style={{ width: `${progress.progress}%` }}
-                              />
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                    {!isUploading && (
-                      <button
-                        onClick={() => removeFile(index)}
-                        className="p-1 rounded hover:bg-pg-navy/10 transition-colors"
-                      >
-                        <X className="w-4 h-4 text-pg-text" />
-                      </button>
-                    )}
+              {files.map((file, index) => (
+                <div
+                  key={index}
+                  className="flex items-center gap-3 p-3 bg-pg-navy/5 rounded-lg"
+                  data-testid="file-upload-selected"
+                >
+                  <File className="w-5 h-5 text-purple-400 flex-shrink-0" />
+                  <div className="flex-1 min-w-0">
+                    <p className="font-medium truncate text-pg-text">{file.name}</p>
+                    <p className="text-sm text-pg-text-secondary">
+                      {(file.size / 1024 / 1024).toFixed(2)} MB
+                    </p>
                   </div>
-                );
-              })}
+                  {!isUploading && (
+                    <button
+                      onClick={() => removeFile(index)}
+                      className="p-1 rounded hover:bg-pg-navy/10 transition-colors"
+                    >
+                      <X className="w-4 h-4 text-pg-text" />
+                    </button>
+                  )}
+                </div>
+              ))}
             </div>
           )}
         </div>
@@ -276,12 +233,13 @@ export const FileUploadModal: React.FC<FileUploadModalProps> = ({
           <button
             onClick={handleUpload}
             disabled={files.length === 0 || isUploading}
+            data-testid="file-upload-submit"
             className="px-6 py-2 bg-gradient-to-r from-purple-500 to-pink-500 text-white font-medium rounded-lg hover:from-purple-600 hover:to-pink-600 transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
           >
             {isUploading ? (
               <>
                 <Loader2 className="w-4 h-4 animate-spin" />
-                Uploading...
+                Adding...
               </>
             ) : (
               <>

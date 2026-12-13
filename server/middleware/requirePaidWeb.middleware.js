@@ -8,25 +8,27 @@
 //
 // Mobile sessions (no Origin header, no web Origin) are a no-op fall-through.
 
-import { getSupabase } from '../config/services.config.js';
+import { getDb } from '../config/services.config.js';
 import { detectPlatform } from '../utils/session-platform.js';
 import logger from '../utils/serverLogger.js';
+import { isDbUnavailable, respondIfDbUnavailable } from '../db/http.js';
 
 const TIER_CACHE_KEY = '__cachedTier';
 
 async function getUserTierCached(req) {
   if (req[TIER_CACHE_KEY]) return req[TIER_CACHE_KEY];
   try {
-    const supabase = getSupabase();
-    const { data, error } = await supabase
+    const db = getDb();
+    const { data, error } = await db
       .from('profiles')
       .select('subscription_tier, subscription_end_date')
       .eq('id', req.userId)
       .single();
 
     // PGRST116 = zero rows: the profile genuinely doesn't exist -> free.
-    // Any other error is an outage; throw so the caller returns 500
+    // Any other error is an outage; throw so the caller returns 503/500
     // (retryable) instead of 402-paywalling a paying user.
+    if (isDbUnavailable(error)) throw error;
     if (error && error.code !== 'PGRST116') {
       throw new Error(`Tier lookup failed: ${error.message || error.code}`);
     }
@@ -42,7 +44,7 @@ async function getUserTierCached(req) {
     req[TIER_CACHE_KEY] = tier;
     return tier;
   } catch (error) {
-    logger.error('requirePaidWeb', 'Failed to get user tier:', error);
+    if (!isDbUnavailable(error)) logger.error('requirePaidWeb', 'Failed to get user tier:', error);
     // Let the outer middleware catch return 500 (retryable) rather than treating
     // an outage as a paywall block (402) for paid users.
     throw error;
@@ -80,6 +82,8 @@ export const requirePaidWeb = async (req, res, next) => {
 
     return next();
   } catch (error) {
+    // Database unreachable: 503 + Retry-After, never a paywall or an auth error.
+    if (respondIfDbUnavailable(error, res)) return undefined;
     logger.error('requirePaidWeb', 'Middleware error:', error);
     // Fail closed on error: if we can't verify, deny rather than expose.
     return res.status(500).json({ error: { message: 'Authorization error' } });

@@ -105,6 +105,9 @@ temp/
 *.orig.*
 web-build/
 
+# Uploaded files kept by the local storage driver (STORAGE_LOCAL_DIR)
+uploads-data/
+
 # Database
 *.sqlite
 *.sqlite3

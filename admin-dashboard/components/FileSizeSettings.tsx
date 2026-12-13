@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react'
 import axios from 'axios'
 import toast from 'react-hot-toast'
 import Cookies from 'js-cookie'
+import { API_URL } from '../lib/api'
 
 export default function FileSizeSettings() {
   const [config, setConfig] = useState({
@@ -12,8 +13,6 @@ export default function FileSizeSettings() {
   const [saving, setSaving] = useState(false)
   const [editMode, setEditMode] = useState(false)
   const [tempLimit, setTempLimit] = useState(10)
-
-  const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api'
 
   useEffect(() => {
     fetchConfig()

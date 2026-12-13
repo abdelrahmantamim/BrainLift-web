@@ -8,12 +8,14 @@ NODE_ENV=production
 PORT=$PORT  # Railway will provide this automatically
 ```
 
-### Database (Supabase) - REQUIRED
+### Database (any PostgreSQL 14+) - REQUIRED
 ```bash
-SUPABASE_URL=https://your-project.supabase.co
-SUPABASE_SERVICE_KEY=your-service-key
-DATABASE_URL=postgresql://postgres:password@db.your-project.supabase.co:5432/postgres
+DATABASE_URL=postgresql://user:password@your-database-host:5432/brainlift
+DATABASE_SSL=require  # disable | require | verify-full; unset follows sslmode= in DATABASE_URL
 ```
+The server needs nothing from the database host except this connection string. Apply the
+schema with `npm run db:migrate` (preview first with `npm run db:rehearse`); see
+`docs/DATABASE_AND_AUTH.md`.
 
 ### Authentication (Better Auth) - REQUIRED
 ```bash
@@ -86,10 +88,11 @@ POSTHOG_API_KEY=your-posthog-api-key
 POSTHOG_HOST=https://us.i.posthog.com
 ```
 
-### File Upload - OPTIONAL (defaults provided)
-```bash
-MAX_FILE_SIZE_MB=50  # Default: 50MB
-```
+### File Upload
+The upload size limit is not an environment variable: it is the `maxFileSize`
+value under *File size* in the admin dashboard (stored in `app_config`), with a
+built-in default when unset. Where uploaded files are kept is set by the
+`STORAGE_*` / `S3_*` variables described in `docs/DATABASE_AND_AUTH.md`.
 
 ### Rate Limiting - OPTIONAL (defaults provided)
 ```bash
@@ -128,4 +131,4 @@ npx web-push generate-vapid-keys
 2. **Use strong, unique secrets for production**
 3. **Update CORS origins to match your actual domains**
 4. **Railway provides the PORT variable automatically - don't override it**
-5. **Database URL should use SSL for production (add ?sslmode=require)**
+5. **The database connection should use TLS in production (`DATABASE_SSL=require`, or `?sslmode=require` in the URL)**

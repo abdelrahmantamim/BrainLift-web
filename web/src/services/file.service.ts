@@ -1,112 +1,29 @@
 import api from './api';
 import type { UploadedFile, FileFolder } from '@/types/file.types';
 
+const STATUSES: ReadonlyArray<UploadedFile['status']> = ['pending', 'processing', 'completed', 'failed'];
+
+interface ProcessingFields {
+  processingStatus?: string | null;
+  processing_status?: string | null;
+  processingError?: string | null;
+  processing_error?: string | null;
+  status?: string;
+  error?: string;
+}
+
+/** The server reports text extraction as `processingStatus` / `processingError`; older rows have neither and are complete. */
+function processingState(file: ProcessingFields): Pick<UploadedFile, 'status' | 'error'> {
+  const raw = file.processingStatus ?? file.processing_status ?? file.status;
+  const status = STATUSES.find((known) => known === raw) ?? 'completed';
+  const error = file.processingError ?? file.processing_error ?? file.error ?? undefined;
+  return { status, error: status === 'failed' ? error || undefined : undefined };
+}
+
+// Uploading is not here on purpose: every upload, online or offline, goes
+// through the device's upload queue (`sync.uploads` in `@/sync`), which stores
+// the bytes first and sends them with an idempotency key.
 class FileService {
-  async uploadFile(
-    file: File,
-    folderId?: string,
-    onProgress?: (progress: number) => void
-  ): Promise<UploadedFile> {
-    const formData = new FormData();
-    formData.append('files', file); // Server expects 'files' field
-    if (folderId) {
-      formData.append('folderId', folderId);
-    }
-
-    const response = await api.post<{ 
-      message: string;
-      files: Array<{
-        id: string;
-        name: string;
-        size: number;
-        type: string;
-        uploadedAt: string;
-        processingStatus?: string;
-        processingNote?: string;
-      }>;
-      warnings?: Array<{ name: string; error: string }>;
-    }>('/files/upload', formData, {
-      headers: {
-        'Content-Type': 'multipart/form-data',
-      },
-      onUploadProgress: (progressEvent) => {
-        if (progressEvent.total && onProgress) {
-          const progress = Math.round((progressEvent.loaded * 100) / progressEvent.total);
-          onProgress(progress);
-        }
-      },
-    });
-
-    // Server returns array of files, but we only upload one
-    if (response.data.files && response.data.files.length > 0) {
-      const uploadedFile = response.data.files[0];
-      return {
-        id: uploadedFile.id,
-        fileName: uploadedFile.name,
-        fileType: uploadedFile.type,
-        fileSize: uploadedFile.size,
-        uploadedAt: uploadedFile.uploadedAt,
-        processedAt: uploadedFile.processingStatus === 'completed' ? uploadedFile.uploadedAt : undefined,
-        status: uploadedFile.processingStatus === 'completed' ? 'completed' as const : 'processing' as const,
-        folderId: folderId,
-      };
-    }
-
-    throw new Error('No file was uploaded');
-  }
-
-  async uploadMultipleFiles(
-    files: File[],
-    folderId?: string,
-    onProgress?: (fileId: string, progress: number) => void
-  ): Promise<UploadedFile[]> {
-    // The server supports multiple files in a single request
-    const formData = new FormData();
-    files.forEach(file => {
-      formData.append('files', file);
-    });
-    if (folderId) {
-      formData.append('folderId', folderId);
-    }
-
-    const response = await api.post<{ 
-      message: string;
-      files: Array<{
-        id: string;
-        name: string;
-        size: number;
-        type: string;
-        uploadedAt: string;
-        processingStatus?: string;
-        processingNote?: string;
-      }>;
-      warnings?: Array<{ name: string; error: string }>;
-    }>('/files/upload', formData, {
-      headers: {
-        'Content-Type': 'multipart/form-data',
-      },
-      onUploadProgress: (progressEvent) => {
-        if (progressEvent.total && onProgress) {
-          const progress = Math.round((progressEvent.loaded * 100) / progressEvent.total);
-          // Report progress for all files combined
-          files.forEach(file => onProgress(file.name, progress));
-        }
-      },
-    });
-
-    // Map server response to UploadedFile format
-    return response.data.files.map(uploadedFile => ({
-      id: uploadedFile.id,
-      fileName: uploadedFile.name,
-      fileType: uploadedFile.type,
-      fileSize: uploadedFile.size,
-      uploadedAt: uploadedFile.uploadedAt,
-      processedAt: uploadedFile.processingStatus === 'completed' ? uploadedFile.uploadedAt : undefined,
-      status: uploadedFile.processingStatus === 'completed' ? 'completed' as const : 'processing' as const,
-      folderId: folderId,
-    }));
-  }
-
   async getFiles(folderId?: string): Promise<UploadedFile[]> {
     const params = folderId ? { folderId } : {};
     const response = await api.get<{ files: unknown[] }>('/files/list', { params });
@@ -127,6 +44,10 @@ class FileService {
         processed_at?: string;
         extractedText?: string;
         extracted_text?: string;
+        processingStatus?: string | null;
+        processing_status?: string | null;
+        processingError?: string | null;
+        processing_error?: string | null;
         status?: string;
         error?: string;
         folder_id?: string;
@@ -194,8 +115,7 @@ class FileService {
         uploadedAt: fileData.uploadedAt || fileData.uploaded_at || new Date().toISOString(),
         processedAt: fileData.processedAt || fileData.processed_at,
         extractedText: fileData.extractedText || fileData.extracted_text,
-        status: (fileData.status as 'pending' | 'processing' | 'completed' | 'failed') || 'completed',
-        error: fileData.error,
+        ...processingState(fileData),
         folderId: fileData.folder_id || fileData.folderId,
         thumbnailUrl: fileData.thumbnailUrl || fileData.thumbnail_url,
       };
@@ -221,6 +141,8 @@ class FileService {
       uploaded_at?: string;
       processedAt?: string;
       processed_at?: string;
+      processingStatus?: string | null;
+      processingError?: string | null;
       status?: string;
       error?: string;
       folder_id?: string;
@@ -235,8 +157,7 @@ class FileService {
       fileSize: file.size || 0,
       uploadedAt: file.uploadedAt || file.uploaded_at || new Date().toISOString(),
       processedAt: file.processedAt || file.processed_at,
-      status: (file.status as 'pending' | 'processing' | 'completed' | 'failed') || 'completed',
-      error: file.error,
+      ...processingState(file),
       folderId: file.folder_id || file.folderId,
     };
   }
@@ -253,8 +174,9 @@ class FileService {
     try {
       const response = await api.get<{ folders: FileFolder[] }>('/folders/list');
       return response.data.folders || [];
-    } catch {
-      console.error('Error fetching folders:');
+    } catch (error) {
+      // Say why: "Network Error" while offline is expected, anything else is worth a look.
+      console.error('Error fetching folders:', error instanceof Error ? error.message : error);
       return [];
     }
   }
@@ -265,8 +187,9 @@ class FileService {
   }
 
   async updateFolder(folderId: string, name: string): Promise<FileFolder> {
-    const response = await api.put<FileFolder>(`/folders/${folderId}`, { name });
-    return response.data;
+    const response = await api.put<{ folder: FileFolder } | FileFolder>(`/folders/${folderId}`, { name });
+    const body = response.data;
+    return 'folder' in body && body.folder ? body.folder : (body as FileFolder);
   }
 
   async deleteFolder(folderId: string): Promise<void> {

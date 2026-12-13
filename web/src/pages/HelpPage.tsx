@@ -6,11 +6,11 @@ import { API_BASE_URL } from '@/config/constants';
 const faqs = [
   {
     q: 'How do I upload study materials?',
-    a: 'Go to the Files section from your dashboard. You can upload PDFs, documents, and images. BrainLift will automatically process them for use with AI tutoring, quizzes, and flashcards.',
+    a: 'Go to the Files section from your dashboard. You can upload PDFs, documents, and images. BrainLift will automatically process them for use with the Tutor, quizzes, and flashcards.',
   },
   {
-    q: 'How does the AI tutor work?',
-    a: 'The AI tutor uses your uploaded materials to answer questions, explain concepts, and help you study. Just open a chat session and start asking questions about your topics.',
+    q: 'How does the Tutor work?',
+    a: 'The Tutor uses your uploaded materials to answer questions, explain concepts, and help you study. Open the Tutor from the menu and start asking questions about your topics.',
   },
   {
     q: 'How are flashcards generated?',
@@ -18,7 +18,7 @@ const faqs = [
   },
   {
     q: 'How does the XP and leveling system work?',
-    a: 'You earn XP by chatting with the AI tutor, completing quizzes, and reviewing flashcards. As you accumulate XP, you level up through 10 ranks from Curious Learner to Legend.',
+    a: 'You earn XP by asking the Tutor, completing quizzes, and reviewing flashcards. As you accumulate XP, you level up through 10 ranks from Curious Learner to Legend.',
   },
   {
     q: 'Can I share content with other users?',
@@ -31,7 +31,7 @@ const faqs = [
 ];
 
 const features = [
-  { icon: <MessageCircle size={24} />, title: 'AI Chat Tutor', desc: 'Ask questions and get explanations on any topic from your materials.' },
+  { icon: <MessageCircle size={24} />, title: 'Tutor', desc: 'Ask questions and get explanations on any topic from your materials.' },
   { icon: <BookOpen size={24} />, title: 'Smart Flashcards', desc: 'Auto-generated or manual flashcards with spaced repetition.' },
   { icon: <HelpCircle size={24} />, title: 'Quizzes', desc: 'Test your knowledge with AI-generated quizzes from your documents.' },
   { icon: <FileText size={24} />, title: 'Document Processing', desc: 'Upload PDFs and documents to create study materials instantly.' },
@@ -137,7 +137,7 @@ const HelpPage: React.FC = () => {
 
           {submitted ? (
             <div className="flex flex-col items-center py-8 text-center">
-              <CheckCircle className="w-16 h-16 text-pg-teal mb-4" />
+              <CheckCircle className="w-12 h-12 text-pg-teal mb-4" />
               <h3 className="text-xl font-semibold font-[Fredoka] text-pg-navy dark:text-[#F5F0FF] mb-2">Message Sent!</h3>
               <p className="text-pg-text dark:text-[#B8AEDE] font-[Nunito] mb-4">We'll get back to you at your email as soon as possible.</p>
               <button
@@ -193,7 +193,7 @@ const HelpPage: React.FC = () => {
                     value={formData.name}
                     onChange={(e) => setFormData(prev => ({ ...prev, name: e.target.value }))}
                     className="w-full px-4 py-3 rounded-xl border-2 border-pg-navy/20 dark:border-[#4A3F66] bg-white dark:bg-[#1A1625] text-pg-navy dark:text-[#F5F0FF] font-[Nunito] focus:outline-none focus:border-pg-coral transition"
-                    placeholder="John Doe"
+                    placeholder="Your name"
                     required
                   />
                 </div>
@@ -207,7 +207,7 @@ const HelpPage: React.FC = () => {
                     value={formData.email}
                     onChange={(e) => setFormData(prev => ({ ...prev, email: e.target.value }))}
                     className="w-full px-4 py-3 rounded-xl border-2 border-pg-navy/20 dark:border-[#4A3F66] bg-white dark:bg-[#1A1625] text-pg-navy dark:text-[#F5F0FF] font-[Nunito] focus:outline-none focus:border-pg-coral transition"
-                    placeholder="john@example.com"
+                    placeholder="name@example.com"
                     required
                   />
                 </div>

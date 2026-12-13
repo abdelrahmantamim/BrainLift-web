@@ -1,6 +1,6 @@
 import express from 'express';
 import { requireAdminAuth } from '../middleware/adminAuth.middleware.js';
-import { getSupabase } from '../config/services.config.js';
+import { getDb } from '../config/services.config.js';
 import fs from 'fs/promises';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -14,13 +14,13 @@ const router = express.Router();
 // Get all files with pagination
 router.get('/', requireAdminAuth, async (req, res) => {
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     const { page = 1, limit = 20, userId = '', type = '' } = req.query;
     
     const offset = (parseInt(page) - 1) * parseInt(limit);
     
     // Build query
-    let query = supabase
+    let query = db
       .from('files')
       .select('*, profiles!inner(email, name)', { count: 'exact' });
     
@@ -62,10 +62,10 @@ router.get('/', requireAdminAuth, async (req, res) => {
 // Get file statistics
 router.get('/stats', requireAdminAuth, async (req, res) => {
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Get file type distribution
-    const { data: fileTypes, error: typeError } = await supabase
+    const { data: fileTypes, error: typeError } = await db
       .from('files')
       .select('type');
     
@@ -99,7 +99,7 @@ router.get('/stats', requireAdminAuth, async (req, res) => {
     const thirtyDaysAgo = new Date();
     thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
     
-    const { data: recentUploads, error: uploadError } = await supabase
+    const { data: recentUploads, error: uploadError } = await db
       .from('files')
       .select('created_at')
       .gte('created_at', thirtyDaysAgo.toISOString());
@@ -137,10 +137,10 @@ router.get('/stats', requireAdminAuth, async (req, res) => {
 router.delete('/:fileId', requireAdminAuth, async (req, res) => {
   try {
     const { fileId } = req.params;
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Get file info first
-    const { data: file, error: fetchError } = await supabase
+    const { data: file, error: fetchError } = await db
       .from('files')
       .select('*')
       .eq('id', fileId)
@@ -153,7 +153,7 @@ router.delete('/:fileId', requireAdminAuth, async (req, res) => {
     }
     
     // Delete from database
-    const { error: deleteError } = await supabase
+    const { error: deleteError } = await db
       .from('files')
       .delete()
       .eq('id', fileId);
@@ -186,9 +186,9 @@ router.delete('/:fileId', requireAdminAuth, async (req, res) => {
 router.get('/:fileId', requireAdminAuth, async (req, res) => {
   try {
     const { fileId } = req.params;
-    const supabase = getSupabase();
+    const db = getDb();
     
-    const { data: file, error } = await supabase
+    const { data: file, error } = await db
       .from('files')
       .select('*, profiles!inner(email, name)')
       .eq('id', fileId)
@@ -224,10 +224,10 @@ router.get('/:fileId', requireAdminAuth, async (req, res) => {
 // Get file size settings
 router.get('/settings/size-limits', requireAdminAuth, async (req, res) => {
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Try to get settings from database
-    const { data: settings, error } = await supabase
+    const { data: settings, error } = await db
       .from('app_settings')
       .select('*')
       .eq('key', 'file_size_limits')
@@ -245,7 +245,7 @@ router.get('/settings/size-limits', requireAdminAuth, async (req, res) => {
       };
       
       // Create default settings in database
-      await supabase
+      await db
         .from('app_settings')
         .insert({
           key: 'file_size_limits',
@@ -276,7 +276,7 @@ router.get('/settings/size-limits', requireAdminAuth, async (req, res) => {
 router.put('/settings/size-limits', requireAdminAuth, async (req, res) => {
   try {
     const { maxFileSize, allowedTypes, maxFilesPerUser, storageQuotaPerUser } = req.body;
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Validation
     if (maxFileSize && (typeof maxFileSize !== 'number' || maxFileSize < 1024)) {
@@ -292,7 +292,7 @@ router.put('/settings/size-limits', requireAdminAuth, async (req, res) => {
     }
     
     // Get current settings
-    const { data: currentSettings } = await supabase
+    const { data: currentSettings } = await db
       .from('app_settings')
       .select('*')
       .eq('key', 'file_size_limits')
@@ -315,7 +315,7 @@ router.put('/settings/size-limits', requireAdminAuth, async (req, res) => {
     
     // Update or insert settings
     if (currentSettings) {
-      await supabase
+      await db
         .from('app_settings')
         .update({
           value: updatedValues,
@@ -323,7 +323,7 @@ router.put('/settings/size-limits', requireAdminAuth, async (req, res) => {
         })
         .eq('key', 'file_size_limits');
     } else {
-      await supabase
+      await db
         .from('app_settings')
         .insert({
           key: 'file_size_limits',

@@ -1,245 +1,190 @@
-import React, { useEffect, useState } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import React, { useCallback, useMemo } from 'react';
+import { useNavigate, useParams } from 'react-router-dom';
+import { ChevronLeft, ChevronRight, Home, ListOrdered, Pencil, RotateCw, Shuffle, X } from 'lucide-react';
+import { useDeck, useDeckCards, useDraft } from '@/sync';
+import { FlipCard } from '@/components/flashcards/study/FlipCard';
 import {
-  ChevronLeft,
-  ChevronRight,
-  RotateCw,
-  BookOpen,
-  Home,
-  X,
-  Shuffle,
-} from 'lucide-react';
-import { useFlashcardStore } from '@/store/flashcardStore';
-import { flashcardService } from '@/services/flashcard.service';
-import type { DeckWithCards, Flashcard } from '@/types/flashcard.types';
-import { cn } from '@/lib/utils';
+  INITIAL_REVIEW,
+  isReviewDraft,
+  resolveReview,
+  reviewDraftKey,
+  shuffledOrder,
+  type ReviewDraft,
+} from '@/components/flashcards/study/reviewPosition';
 
+/**
+ * Browse every card of a deck, in order or shuffled. Reads the local store
+ * only, so it works offline, and it never changes a card's schedule. The
+ * place (card, side, shuffled order) is kept in a draft.
+ */
 export const FlashcardReviewPage: React.FC = () => {
   const { id } = useParams<{ id: string }>();
+  const deckId = id ?? '';
   const navigate = useNavigate();
-  const { fetchDeck, isLoading } = useFlashcardStore();
+  const deck = useDeck(id);
+  const deckCards = useDeckCards(id);
+  const draft = useDraft<ReviewDraft>(reviewDraftKey(deckId), INITIAL_REVIEW);
+  const { setValue } = draft;
 
-  const [deck, setDeck] = useState<DeckWithCards | null>(null);
-  const [reviewCards, setReviewCards] = useState<Flashcard[]>([]);
-  const [currentIndex, setCurrentIndex] = useState(0);
-  const [showAnswer, setShowAnswer] = useState(false);
+  const position = isReviewDraft(draft.value) ? draft.value : INITIAL_REVIEW;
+  const { cards, index } = useMemo(() => resolveReview(deckCards.data, position), [deckCards.data, position]);
 
-  useEffect(() => {
-    if (id) {
-      loadDeck();
-    }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id]);
+  const update = useCallback(
+    (change: (current: ReviewDraft) => ReviewDraft) => {
+      setValue((previous) => change(isReviewDraft(previous) ? previous : INITIAL_REVIEW));
+    },
+    [setValue],
+  );
 
-  const loadDeck = async () => {
-    try {
-      const deckData = await fetchDeck(id!);
-      if (deckData) {
-        setDeck(deckData);
-        // Cards from new API are already in Flashcard format
-        const flashcards: Flashcard[] = deckData.cards.map(card => ({
-          ...card,
-          easeFactor: card.easeFactor || 2.5,
-          interval: card.interval || 1,
-          repetitions: card.repetitions || 0,
-        }));
-        setReviewCards(flashcards);
-
-        // Track flashcard activity for daily goals
-        flashcardService.startSession(id!, deckData.deck.name, flashcards.length).catch(() => {
-          // Tracking failure shouldn't block the user
-        });
-      }
-    } catch {
-      navigate('/flashcards');
-    }
+  const goTo = (target: number) => {
+    const card = cards[Math.max(0, Math.min(cards.length - 1, target))];
+    if (card) update((current) => ({ ...current, cardId: card.id, side: 'front' }));
   };
 
-  const handleFlip = () => {
-    setShowAnswer(!showAnswer);
+  const flip = () => {
+    const card = cards[index];
+    if (!card) return;
+    // The id is pinned on the first flip too, so the side belongs to this card.
+    update((current) => ({ ...current, cardId: card.id, side: current.side === 'front' ? 'back' : 'front' }));
   };
 
-  const handleNext = () => {
-    if (currentIndex < reviewCards.length - 1) {
-      setCurrentIndex(currentIndex + 1);
-      setShowAnswer(false);
-    }
+  const shuffle = () => {
+    const order = shuffledOrder(cards.map((card) => card.id));
+    update(() => ({ v: 1, order, cardId: order[0] ?? null, side: 'front' }));
   };
 
-  const handlePrevious = () => {
-    if (currentIndex > 0) {
-      setCurrentIndex(currentIndex - 1);
-      setShowAnswer(false);
-    }
+  const deckOrder = () => {
+    update(() => ({ v: 1, order: null, cardId: deckCards.data[0]?.id ?? null, side: 'front' }));
   };
 
-  const handleShuffle = () => {
-    const shuffled = [...reviewCards].sort(() => Math.random() - 0.5);
-    setReviewCards(shuffled);
-    setCurrentIndex(0);
-    setShowAnswer(false);
-  };
-
-  const handleRestart = () => {
-    setCurrentIndex(0);
-    setShowAnswer(false);
-  };
-
-  if (isLoading) {
-    return (
-      <div className="flex items-center justify-center min-h-screen">
-        <div className="text-center">
-          <BookOpen className="w-12 h-12 mx-auto mb-4 text-pg-coral animate-pulse" />
-          <p className="font-body text-pg-text-secondary">Loading flashcards...</p>
-        </div>
-      </div>
-    );
+  // Nothing is shown before the saved place and the cards have been read.
+  if (!draft.ready || deck.loading || deckCards.loading) {
+    return <div data-testid="review-loading" aria-busy="true" className="min-h-[40vh]" />;
   }
 
-  if (!deck || reviewCards.length === 0) {
+  if (!deck.data || cards.length === 0) {
     return (
-      <div className="flex items-center justify-center min-h-screen">
-        <div className="text-center">
-          <p className="font-body text-pg-text-secondary mb-4">No cards to review</p>
-          <button
-            onClick={() => navigate('/flashcards')}
-            className="pg-btn pg-btn-outline"
-          >
-            Back to Decks
-          </button>
-        </div>
-      </div>
-    );
-  }
-
-  const currentCard = reviewCards[currentIndex];
-  const progress = ((currentIndex + 1) / reviewCards.length) * 100;
-
-  return (
-    <div className="max-w-4xl mx-auto px-4 py-8">
-      {/* Header */}
-      <div className="flex items-center justify-between mb-6">
-        <button
-          onClick={() => navigate('/flashcards')}
-          className="p-2 rounded-lg hover:bg-pg-cream transition-colors"
-        >
-          <X className="w-5 h-5 text-pg-navy" />
-        </button>
-
-        <div className="flex-1 mx-8">
-          <div className="flex items-center justify-between text-sm font-body text-pg-text-secondary mb-2">
-            <span>{deck.deck.name} (Review Mode)</span>
-            <span>{currentIndex + 1} / {reviewCards.length}</span>
-          </div>
-          <div className="pg-xp-track">
-            <div
-              className="pg-xp-fill transition-all duration-300"
-              style={{ width: `${progress}%` }}
-            />
-          </div>
-        </div>
-
-        <button
-          onClick={handleShuffle}
-          className="p-2 rounded-lg hover:bg-pg-cream transition-colors"
-          title="Shuffle cards"
-        >
-          <Shuffle className="w-5 h-5 text-pg-navy" />
-        </button>
-      </div>
-
-      {/* Flashcard */}
-      <div className="relative h-96 mb-8 perspective-1000">
-        <div
-          className={cn(
-            "relative w-full h-full transition-transform duration-500 transform-style-3d cursor-pointer",
-            showAnswer && "rotate-y-180"
-          )}
-          onClick={handleFlip}
-        >
-          {/* Front — Question */}
-          <div className="pg-card shadow-clay-coral absolute inset-0 h-full p-8 flex flex-col text-center backface-hidden">
-            <p className="text-sm font-body text-pg-text-secondary mb-4 flex-shrink-0">Question</p>
-            <div className="flex-1 overflow-y-auto flex items-center justify-center">
-              <div>
-                <h2 className="text-2xl font-heading font-bold text-pg-navy">{currentCard.question}</h2>
-                {currentCard.citation && (
-                  <p className="text-sm font-body text-pg-text-secondary mt-4">Source: {currentCard.citation}</p>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* Back — Answer */}
-          <div className="pg-card shadow-clay-teal absolute inset-0 h-full p-8 flex flex-col text-center backface-hidden rotate-y-180">
-            <p className="text-sm font-body text-pg-text-secondary mb-4 flex-shrink-0">Answer</p>
-            <div className="flex-1 overflow-y-auto flex items-center justify-center">
-              <div>
-                <h2 className="text-2xl font-heading font-bold text-pg-navy">{currentCard.answer}</h2>
-                {currentCard.citation && (
-                  <p className="text-sm font-body text-pg-text-secondary mt-4">Source: {currentCard.citation}</p>
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Controls */}
-      <div className="space-y-4">
-        <button
-          onClick={handleFlip}
-          className="w-full pg-btn pg-btn-coral transform hover:scale-[1.02]"
-        >
-          {showAnswer ? 'Show Question' : 'Show Answer'}
-        </button>
-
-        <div className="flex items-center justify-between">
-          <button
-            onClick={handlePrevious}
-            disabled={currentIndex === 0}
-            className="pg-btn pg-btn-outline disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
-          >
-            <ChevronLeft className="w-5 h-5" />
-            Previous
-          </button>
-
-          <div className="flex gap-2">
-            <button
-              onClick={handleFlip}
-              className="p-2 rounded-lg hover:bg-pg-cream transition-colors"
-            >
-              <RotateCw className="w-5 h-5 text-pg-navy" />
-            </button>
-
-            {currentIndex === reviewCards.length - 1 && (
-              <button
-                onClick={handleRestart}
-                className="pg-btn pg-btn-outline"
-              >
-                Restart
+      <div className="mx-auto w-full min-w-0 max-w-3xl px-0 py-2 sm:px-2 sm:py-6" data-testid="review-empty">
+        <div className="rounded-2xl border-3 border-pg-navy bg-pg-surface p-5 text-center shadow-clay-teal sm:p-8">
+          <h1 className="mb-2 break-words font-heading text-2xl text-pg-navy [overflow-wrap:anywhere]">
+            {deck.data ? deck.data.name : 'This deck isn’t here'}
+          </h1>
+          <p className="mb-6 font-body text-pg-text-secondary">
+            {deck.data ? 'This deck has no cards yet.' : 'It may have been deleted, or it has not reached this device yet.'}
+          </p>
+          <div className="flex flex-col justify-center gap-3 sm:flex-row">
+            {deck.data && (
+              <button type="button" onClick={() => navigate(`/flashcards/${deckId}/edit`)} className="pg-btn pg-btn-coral justify-center">
+                <Pencil className="h-5 w-5" aria-hidden="true" />
+                Add cards
               </button>
             )}
+            <button type="button" onClick={() => navigate('/flashcards')} className="pg-btn pg-btn-outline justify-center">
+              <Home className="h-5 w-5" aria-hidden="true" />
+              Back to decks
+            </button>
           </div>
+        </div>
+      </div>
+    );
+  }
 
+  const currentCard = cards[index];
+  const side = position.cardId === currentCard.id ? position.side : 'front';
+  const isLast = index === cards.length - 1;
+  const shuffled = position.order !== null;
+
+  return (
+    <div className="mx-auto w-full min-w-0 max-w-3xl px-0 py-2 sm:px-2 sm:py-6" data-testid="review-session">
+      <div className="mb-4 flex min-w-0 items-center gap-3 sm:mb-6">
+        <button
+          type="button"
+          aria-label="Back to decks"
+          title="Back to decks"
+          onClick={() => navigate('/flashcards')}
+          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border-2 border-pg-border bg-pg-surface text-pg-text transition-colors hover:bg-pg-cream"
+        >
+          <X className="h-5 w-5" aria-hidden="true" />
+        </button>
+
+        <div className="min-w-0 flex-1">
+          <div className="mb-2 flex min-w-0 items-center justify-between gap-3 font-body text-sm text-pg-text-secondary">
+            <span className="truncate" title={deck.data.name}>
+              {deck.data.name} · Browse
+            </span>
+            <span data-testid="review-progress" data-current={index + 1} data-total={cards.length} className="shrink-0 font-semibold text-pg-text">
+              {index + 1} / {cards.length}
+            </span>
+          </div>
+          <div className="pg-xp-track h-2">
+            <div className="pg-xp-fill transition-all duration-300" style={{ width: `${((index + 1) / cards.length) * 100}%` }} />
+          </div>
+        </div>
+
+        <button
+          type="button"
+          data-testid={shuffled ? 'review-deck-order' : 'review-shuffle'}
+          aria-label={shuffled ? 'Back to deck order' : 'Shuffle (for this viewing only)'}
+          title={shuffled ? 'Back to deck order' : 'Shuffle (for this viewing only)'}
+          onClick={shuffled ? deckOrder : shuffle}
+          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border-2 border-pg-border bg-pg-surface text-pg-text transition-colors hover:bg-pg-cream"
+        >
+          {shuffled ? <ListOrdered className="h-5 w-5" aria-hidden="true" /> : <Shuffle className="h-5 w-5" aria-hidden="true" />}
+        </button>
+      </div>
+
+      <div className="mb-6">
+        <FlipCard
+          key={currentCard.id}
+          cardId={currentCard.id}
+          question={currentCard.question}
+          answer={currentCard.answer}
+          citation={currentCard.citation}
+          side={side}
+          onFlip={flip}
+          toReview={!!currentCard.conflictId}
+        />
+      </div>
+
+      <div className="space-y-3">
+        <button type="button" data-testid="study-flip" onClick={flip} className="pg-btn pg-btn-coral w-full justify-center">
+          <RotateCw className="h-5 w-5" aria-hidden="true" />
+          {side === 'back' ? 'Show question' : 'Show answer'}
+        </button>
+
+        <div className="grid grid-cols-2 gap-3">
           <button
-            onClick={handleNext}
-            disabled={currentIndex === reviewCards.length - 1}
-            className="pg-btn pg-btn-outline disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
+            type="button"
+            data-testid="review-previous"
+            onClick={() => goTo(index - 1)}
+            disabled={index === 0}
+            className="pg-btn pg-btn-outline justify-center disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <ChevronLeft className="h-5 w-5" aria-hidden="true" />
+            Previous
+          </button>
+          <button
+            type="button"
+            data-testid="review-next"
+            onClick={() => goTo(index + 1)}
+            disabled={isLast}
+            className="pg-btn pg-btn-outline justify-center disabled:cursor-not-allowed disabled:opacity-50"
           >
             Next
-            <ChevronRight className="w-5 h-5" />
+            <ChevronRight className="h-5 w-5" aria-hidden="true" />
           </button>
         </div>
 
-        {currentIndex === reviewCards.length - 1 && (
-          <button
-            onClick={() => navigate('/flashcards')}
-            className="w-full pg-btn pg-btn-teal flex items-center justify-center gap-2"
-          >
-            <Home className="w-5 h-5" />
-            Back to Decks
-          </button>
+        {isLast && (
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <button type="button" data-testid="review-restart" onClick={() => goTo(0)} className="pg-btn pg-btn-outline justify-center">
+              Start over
+            </button>
+            <button type="button" onClick={() => navigate('/flashcards')} className="pg-btn pg-btn-teal justify-center">
+              <Home className="h-5 w-5" aria-hidden="true" />
+              Back to decks
+            </button>
+          </div>
         )}
       </div>
     </div>

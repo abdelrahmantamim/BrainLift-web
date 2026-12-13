@@ -6,7 +6,9 @@ export interface UploadedFile {
   uploadedAt: string;
   processedAt?: string;
   extractedText?: string;
+  /** Text extraction on the server (`processingStatus`). `failed`: the file is stored but no text could be read from it. */
   status: 'pending' | 'processing' | 'completed' | 'failed';
+  /** Why no text could be read (`processingError`). Only with status `failed`. */
   error?: string;
   folderId?: string;
   thumbnailUrl?: string;

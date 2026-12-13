@@ -5,6 +5,15 @@ import { sharingService } from '@/services/sharing.service';
 import type { ShareOptions } from '@/services/sharing.service';
 import toast from 'react-hot-toast';
 import { cn } from '@/lib/utils';
+import { Select } from '@/components/ui/Select';
+
+const EXPIRY_OPTIONS = [
+  { value: '1', label: '1 hour' },
+  { value: '24', label: '1 day' },
+  { value: String(24 * 7), label: '1 week' },
+  { value: String(24 * 30), label: '1 month' },
+  { value: '0', label: 'Never' },
+];
 
 interface ShareModalProps {
   isOpen: boolean;
@@ -145,8 +154,10 @@ export const ShareModal: React.FC<ShareModalProps> = ({
             Share {title}
           </h2>
           <button
+            type="button"
             onClick={onClose}
-            className="p-2 hover:bg-pg-navy/10 rounded-lg transition-colors"
+            aria-label="Close"
+            className="p-2 hover:bg-pg-cream rounded-lg transition-colors"
           >
             <X className="w-5 h-5 text-pg-navy" />
           </button>
@@ -160,31 +171,30 @@ export const ShareModal: React.FC<ShareModalProps> = ({
               <div className="space-y-4">
                 {/* Expiration */}
                 <div>
-                  <label className="flex items-center gap-2 text-sm font-heading font-semibold mb-2 text-pg-navy">
+                  <label htmlFor="share-expires" className="flex items-center gap-2 text-sm font-heading font-semibold mb-2 text-pg-navy">
                     <Clock className="w-4 h-4" />
                     Expires after
                   </label>
-                  <select
-                    value={options.expiresIn}
+                  <Select
+                    id="share-expires"
+                    data-testid="share-expires"
+                    value={String(options.expiresIn ?? 0)}
                     onChange={(e) => setOptions({ ...options, expiresIn: Number(e.target.value) })}
-                    className="w-full px-3 py-2 bg-pg-surface border-2 border-pg-navy rounded-lg focus:outline-none focus:ring-2 focus:ring-pg-coral font-body text-pg-text"
-                  >
-                    <option value={1}>1 hour</option>
-                    <option value={24}>1 day</option>
-                    <option value={24 * 7}>1 week</option>
-                    <option value={24 * 30}>1 month</option>
-                    <option value={0}>Never</option>
-                  </select>
+                    options={EXPIRY_OPTIONS}
+                    className="font-body"
+                  />
                 </div>
 
                 {/* Max Imports */}
                 <div>
-                  <label className="flex items-center gap-2 text-sm font-heading font-semibold mb-2 text-pg-navy">
+                  <label htmlFor="share-max-imports" className="flex items-center gap-2 text-sm font-heading font-semibold mb-2 text-pg-navy">
                     <Eye className="w-4 h-4" />
                     Maximum imports (optional)
                   </label>
                   <input
+                    id="share-max-imports"
                     type="number"
+                    min={1}
                     value={options.maxImports || ''}
                     onChange={(e) => setOptions({ ...options, maxImports: e.target.value ? Number(e.target.value) : undefined })}
                     placeholder="Unlimited"

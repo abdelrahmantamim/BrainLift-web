@@ -13,7 +13,6 @@ import morgan from 'morgan';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import cookieParser from 'cookie-parser';
-import { toNodeHandler } from 'better-auth/node';
 
 // Get __dirname equivalent in ESM
 const __filename = fileURLToPath(import.meta.url);
@@ -21,27 +20,32 @@ const __dirname = path.dirname(__filename);
 
 // Import our custom logger
 import logger from './utils/serverLogger.js';
+import { checkStorage } from './storage/index.js';
 
 logger.info('Server', 'Starting BrainLift server with Better Auth...');
 logger.info('Server', `Node version: ${process.version}`);
 logger.info('Server', `Environment: ${process.env.NODE_ENV || 'development'}`);
 
 // Initialize services
-import { initializeDatabase, getDatabase } from './config/database.config.js';
-import { initializeServices, getSupabase } from './config/services.config.js';
+import { initializeServices } from './config/services.config.js';
+import { databaseStatus } from './db/index.js';
+import { dbOutageGuard } from './db/http.js';
+import { installProcessGuards } from './db/processGuards.js';
 import { initializeOcrPool } from './utils/initializeOcr.js';
 
-// Initialize core services synchronously (fast)
+// A dropped database connection must never take the process down.
+installProcessGuards({ logger });
+
+// Initialize core services synchronously (fast). The database pool connects
+// on demand: if the database is not reachable yet the server still starts,
+// answers 503 for data requests, and recovers by itself when it comes back.
 try {
-  logger.info('Server', 'Initializing database...');
-  initializeDatabase();
   logger.info('Server', 'Initializing services...');
   initializeServices();
-  logger.info('Server', '✅ Database and services initialized');
+  logger.info('Server', '✅ Services initialized');
 } catch (error) {
-  logger.error('Server', '❌ Failed to initialize:', error.message);
+  logger.error('Server', '❌ Failed to initialize services (continuing):', error.message);
   logger.error('Server', 'Stack trace:', error.stack);
-  process.exit(1);
 }
 
 // Delay heavy initialization until after server starts
@@ -69,13 +73,11 @@ const filesRouter = createFilesRouter(dynamicUpload);
 // Mobile files routes removed (was using deprecated Clerk/Convex)
 import aiRouter from './routes/ai.routes.js';
 import adminRouter from './routes/admin.routes.js';
-import adminModerationRouter from './routes/admin-moderation.routes.js';
-import adminViralRouter from './routes/admin-viral.routes.js';
-import adminCircuitBreakerRouter from './routes/admin-circuit-breaker.routes.js';
 import notificationsRouter from './routes/notifications.routes.js';
 import userRouter from './routes/user.routes.js';
 import quizRouter from './routes/quiz.routes.js';
 import flashcardsRouter from './routes/flashcards.routes.js';
+import createSyncRouter from './routes/sync.routes.js';
 import chatRouter from './routes/chat.routes.js';
 import betterAuthRouter from './routes/better-auth.routes.js';
 import betterAuthSessionRouter from './routes/better-auth-session.routes.js';
@@ -84,26 +86,25 @@ import foldersRouter from './routes/folders.routes.js';
 import pdfRouter from './routes/pdf.routes.js';
 import qrRouter from './routes/qr.routes.js';
 import oauthRouter from './routes/oauth.routes.js';
+import oauthWebRouter from './routes/oauth-web.routes.js';
 import statsRouter from './routes/stats.routes.js';
 import xpRouter from './routes/xp.routes.js';
 import profileRouter from './routes/profile.routes.js';
 import chartsRouter from './routes/charts.routes.js';
 import featureFlagsRouter from './routes/feature-flags.routes.js';
 import supportRouter from './routes/support.routes.js';
-import testOpenRouterRouter from './routes/test-openrouter.routes.js';
 import webhookRouter from './routes/webhook.routes.js';
 
 // Load model config
 import { loadModelConfig } from './utils/modelConfig.js';
 loadModelConfig();
 
-// Import sync middleware
-import { syncUserToSupabase } from './middleware/syncUser.middleware.js';
+// Guarantees a profiles row for the signed-in user
+import { ensureProfile } from './middleware/syncUser.middleware.js';
 
 // Import rate limiters
 import {
   apiLimiter,
-  authLimiter,
   chatLimiter,
   uploadLimiter,
   generationLimiter,
@@ -125,9 +126,20 @@ import { sanitizeError } from './middleware/errorSanitizer.middleware.js';
 // Import security middleware
 import { enforceHTTPS } from './middleware/security.middleware.js';
 
-// Trust proxy for rate limiting to work correctly behind reverse proxies
-// Note: We use custom keyGenerator in rateLimiter.middleware.js to handle IP extraction
-app.set('trust proxy', 1);
+// How many reverse proxies sit in front of this server. Express derives the
+// client address (req.ip) from X-Forwarded-For only as far as this allows, and
+// rate limiting keys on req.ip — so a wrong value either lets clients spoof
+// their address (too high) or makes everyone share the proxy's (too low).
+// TRUST_PROXY: a hop count ("1" = one proxy, the default), "false" when the
+// server is reached directly, or a list of proxy addresses/subnets.
+function trustProxySetting() {
+  const raw = (process.env.TRUST_PROXY ?? '1').trim();
+  if (raw === '' || raw.toLowerCase() === 'false' || raw === '0') return false;
+  // "true" would trust any X-Forwarded-For value a client sends; treat it as one hop.
+  if (raw.toLowerCase() === 'true') return 1;
+  return /^\d+$/.test(raw) ? Number(raw) : raw;
+}
+app.set('trust proxy', trustProxySetting());
 
 // Enforce HTTPS in production
 app.use(enforceHTTPS);
@@ -153,7 +165,7 @@ app.use(helmet({
 // CORS configuration
 const isProduction = process.env.NODE_ENV === 'production';
 
-app.use(cors({
+const corsMiddleware = cors({
   origin: function (origin, callback) {
     // Allow requests with no origin (mobile apps, Postman, etc.)
     if (!origin) return callback(null, true);
@@ -166,6 +178,7 @@ app.use(cors({
       'https://brain-lift-admin.vercel.app',  // Admin dashboard on Vercel
       'https://brain-lift-website.vercel.app',  // Web app on Vercel
       process.env.FRONTEND_URL,
+      process.env.WEB_APP_URL,
       process.env.MOBILE_APP_URL,
       process.env.ADMIN_DASHBOARD_URL,  // Environment variable for admin dashboard
     ];
@@ -194,8 +207,19 @@ app.use(cors({
   },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'Cookie'],
-}));
+  // Idempotency-Key lets the web app retry an upload or a save after a
+  // dropped connection without doing it twice.
+  allowedHeaders: ['Content-Type', 'Authorization', 'Cookie', 'Idempotency-Key', 'X-Requested-With'],
+  // Headers the web app reads from cross-origin responses.
+  exposedHeaders: ['Retry-After', 'RateLimit-Reset', 'RateLimit-Remaining', 'Idempotency-Replayed', 'Content-Disposition'],
+});
+
+// The OAuth redirect endpoints are reached by browser navigation and form
+// posts (Apple posts its answer from appleid.apple.com), not by scripts, so
+// the CORS allowlist does not apply to them. The code exchange is called by
+// the web app's script and stays under it.
+const isOAuthNavigation = (req) => req.path.startsWith('/api/oauth/web/') && req.path !== '/api/oauth/web/exchange';
+app.use((req, res, next) => (isOAuthNavigation(req) ? next() : corsMiddleware(req, res, next)));
 
 // Compression - skip for SSE (Server-Sent Events) responses
 app.use(compression({
@@ -213,10 +237,42 @@ if (process.env.NODE_ENV !== 'production') {
   app.use(morgan('dev'));
 }
 
-// Health check - responds immediately
+// File storage as last observed. Checked in the background (at start, then
+// once a minute) so a health request never waits on a disk or a bucket.
+let storageState = { ok: null, driver: String(process.env.STORAGE_DRIVER || 'local') };
+function observeStorage() {
+  checkStorage()
+    .then((state) => {
+      if (state.ok === false && storageState.ok !== false) logger.error('Storage', `File storage is not usable: ${state.error}`);
+      storageState = state;
+    })
+    .catch((error) => {
+      storageState = { ok: false, driver: storageState.driver, error: error.message };
+    });
+}
+if (process.env.NODE_ENV !== 'test') {
+  observeStorage();
+  setInterval(observeStorage, 60_000).unref();
+}
+
+// Database and storage readiness as last observed (never waits for either).
+// `ready` follows the database only: studying works without file storage.
+function readiness() {
+  const database = databaseStatus();
+  return {
+    ready: database.ok === true,
+    database: database.ok === true ? 'ok' : database.ok === false ? 'unavailable' : 'unknown',
+    storage: storageState.ok === true ? 'ok' : storageState.ok === false ? 'unavailable' : 'unknown',
+    storageDriver: storageState.driver,
+  };
+}
+
+// Health check - responds immediately. Always 200 while the process is alive
+// (liveness); `ready` says whether the database is reachable (readiness).
 app.get('/health', (req, res) => {
   res.status(200).json({
     status: 'ok',
+    ...readiness(),
     timestamp: new Date().toISOString(),
     service: 'ai-services',
     version: '2.0.0',
@@ -238,6 +294,7 @@ app.get('/', (req, res) => {
 app.get('/api/health', (req, res) => {
   res.status(200).json({
     status: 'ok',
+    ...readiness(),
     timestamp: new Date().toISOString(),
     service: 'ai-services-api',
     version: '2.0.0'
@@ -247,7 +304,11 @@ app.get('/api/health', (req, res) => {
 // Catch all unmatched routes early to prevent middleware issues
 app.get('*', (req, res, next) => {
   // Only catch GET requests that look like health checks
-  if (req.method === 'GET' && (req.path === '/healthz' || req.path === '/ready' || req.path === '/live')) {
+  if (req.method === 'GET' && req.path === '/ready') {
+    // Readiness probe: 503 until the database answers.
+    const state = readiness();
+    res.status(state.ready ? 200 : 503).json({ status: state.ready ? 'ok' : 'unavailable', ...state });
+  } else if (req.method === 'GET' && (req.path === '/healthz' || req.path === '/live')) {
     res.status(200).json({ status: 'ok' });
   } else {
     next();
@@ -261,10 +322,25 @@ app.use(cookieParser());
 app.use(express.json({ limit: '5mb' }));
 app.use(express.urlencoded({ extended: true, limit: '5mb' }));
 
+// Offline sync stores study text exactly as typed ("a < b", "<div>"); its
+// router reads the body as parsed, not the HTML-stripped copy made below.
+app.use('/api/sync', (req, res, next) => { req.syncBody = req.body; next(); });
+
 // XSS Protection - sanitize all inputs
 app.use(sanitizeInput);
 
-// Request logging
+// Database outage safety net: a request that hit an unreachable database is
+// answered 503 + Retry-After, whatever its handler made of the failed lookup
+// (never 401/404/an empty list). Must stay after the body parsers and before
+// every route.
+app.use(dbOutageGuard);
+
+// Request logging. Sign-in redirects carry one-time codes in the query
+// string; those never go to the log.
+morgan.token('url', (req) => {
+  const url = req.originalUrl || req.url || '';
+  return /^\/api\/(oauth|auth)\//.test(url) ? url.split('?')[0] : url;
+});
 app.use(morgan('combined', {
   stream: { write: (message) => logger.info('HTTP', message.trim()) },
 }));
@@ -272,13 +348,14 @@ app.use(morgan('combined', {
 // Apply global rate limiting (less restrictive)
 app.use('/api/', apiLimiter);
 
-// Better Auth routes (must come before other routes) - with strict auth rate limiting
-app.use('/api/auth', authLimiter, betterAuthRouter);
-app.use('/api/auth/session', authLimiter, betterAuthSessionRouter);
+// Sign-in and session routes (must come before other routes). Each credential
+// endpoint carries its own limiter; reading or renewing a session and signing
+// out are never counted against sign-in limits.
+app.use('/api/auth/session', betterAuthSessionRouter);
+app.use('/api/auth', betterAuthRouter);
 
 // Import auth middleware for Better Auth
 import { requireAuth } from './middleware/auth.middleware.js';
-import { requireAuthForRefresh } from './middleware/auth.middleware.js';
 import { trackDeviceFingerprint, requireTrustedDevice } from './middleware/deviceFingerprint.middleware.js';
 
 // API Key authentication middleware
@@ -287,7 +364,6 @@ import { authenticateAPI } from './middleware/apiAuth.middleware.js';
 // Web paywall: blocks free-tier users on web sessions from feature endpoints.
 // No-op for mobile sessions (preserves existing mobile behavior 1:1).
 import { requirePaidWeb } from './middleware/requirePaidWeb.middleware.js';
-import { detectPlatform, tagSessionPlatform } from './utils/session-platform.js';
 
 // AI Service routes (protected by API key) - with AI generation rate limiting
 app.use('/api/ai', authenticateAPI, generationLimiter, aiRouter);
@@ -297,7 +373,8 @@ app.use('/api/webhooks/revenuecat', express.json(), webhookRouter);
 
 // Public routes (no auth required) - still need rate limiting
 app.use('/api/share', apiLimiter, shareRouter);
-app.use('/api/oauth', authLimiter, oauthRouter);
+app.use('/api/oauth/web', oauthWebRouter);
+app.use('/api/oauth', oauthRouter);
 app.use('/api/qr', apiLimiter, qrRouter);
 app.use('/api/feature-flags', apiLimiter, featureFlagsRouter);
 
@@ -312,68 +389,33 @@ app.use('/api/support', requireAuth, apiLimiter, supportRouter);
 // Protected routes (Better Auth required) - with specific rate limits
 // /api/user contains both paywall-exempt (profile read, subscription) and gated (avatar, chat-background)
 // routes — gating is applied inside the router, not at mount.
-app.use('/api/user', requireAuth, trackDeviceFingerprint, syncUserToSupabase, express.json({ limit: '10mb' }), userRouter);
-app.use('/api/profile', requireAuth, trackDeviceFingerprint, syncUserToSupabase, apiLimiter, express.json({ limit: '10mb' }), profileRouter);
-app.use('/api/files', requireAuth, trackDeviceFingerprint, syncUserToSupabase, requirePaidWeb, uploadLimiter, filesRouter);
-app.use('/api/folders', requireAuth, trackDeviceFingerprint, syncUserToSupabase, requirePaidWeb, apiLimiter, foldersRouter);
-app.use('/api/quiz', requireAuth, trackDeviceFingerprint, syncUserToSupabase, requirePaidWeb, generationLimiter, quizRouter);
-app.use('/api/flashcards', requireAuth, trackDeviceFingerprint, syncUserToSupabase, requirePaidWeb, generationLimiter, flashcardsRouter);
-app.use('/api/chat', requireAuth, trackDeviceFingerprint, syncUserToSupabase, requirePaidWeb, userChatLimiter, chatRouter);
+app.use('/api/user', requireAuth, trackDeviceFingerprint, ensureProfile, express.json({ limit: '10mb' }), userRouter);
+app.use('/api/profile', requireAuth, trackDeviceFingerprint, ensureProfile, apiLimiter, express.json({ limit: '10mb' }), profileRouter);
+app.use('/api/files', requireAuth, trackDeviceFingerprint, ensureProfile, requirePaidWeb, uploadLimiter, filesRouter);
+app.use('/api/folders', requireAuth, trackDeviceFingerprint, ensureProfile, requirePaidWeb, apiLimiter, foldersRouter);
+app.use('/api/quiz', requireAuth, trackDeviceFingerprint, ensureProfile, requirePaidWeb, generationLimiter, quizRouter);
+app.use('/api/flashcards', requireAuth, trackDeviceFingerprint, ensureProfile, requirePaidWeb, generationLimiter, flashcardsRouter);
+// Same chain as /api/flashcards, with its own per-account limiter inside the router.
+app.use('/api/sync', requireAuth, trackDeviceFingerprint, ensureProfile, requirePaidWeb, createSyncRouter());
+app.use('/api/chat', requireAuth, trackDeviceFingerprint, ensureProfile, requirePaidWeb, userChatLimiter, chatRouter);
 app.get('/api/notifications/vapid-key', apiLimiter, (req, res) => {
-  const vapidPublicKey = process.env.VAPID_PUBLIC_KEY || 'BKd0G7BL7zKn7F8OVW5GWQmFPj0LpF5YnMHcG8LnZ0Q2F5R3JqCWV6V1t8LkJpX6QZ9F0M1KvQz2Q3F5R3JqCWV';
+  // No built-in key: a subscription made with a key this server cannot sign
+  // for would never receive anything.
+  const vapidPublicKey = process.env.VAPID_PUBLIC_KEY;
+  if (!vapidPublicKey) {
+    return res.status(503).json({ error: { message: 'Push notifications are not set up on this server.', code: 'PUSH_NOT_CONFIGURED' } });
+  }
   res.json({ publicKey: vapidPublicKey });
 });
-app.use('/api/notifications', requireAuth, trackDeviceFingerprint, syncUserToSupabase, requirePaidWeb, apiLimiter, notificationsRouter);
-app.use('/api/pdf', requireAuth, trackDeviceFingerprint, syncUserToSupabase, requirePaidWeb, uploadLimiter, pdfRouter); // PDF generation rate limiting
-app.use('/api/stats', requireAuth, trackDeviceFingerprint, syncUserToSupabase, requirePaidWeb, apiLimiter, statsRouter);
-app.use('/api/xp', requireAuth, trackDeviceFingerprint, syncUserToSupabase, requirePaidWeb, apiLimiter, xpRouter);
-app.use('/api/charts', requireAuth, trackDeviceFingerprint, syncUserToSupabase, requirePaidWeb, generationLimiter, chartsRouter);
+app.use('/api/notifications', requireAuth, trackDeviceFingerprint, ensureProfile, requirePaidWeb, apiLimiter, notificationsRouter);
+app.use('/api/pdf', requireAuth, trackDeviceFingerprint, ensureProfile, requirePaidWeb, uploadLimiter, pdfRouter); // PDF generation rate limiting
+app.use('/api/stats', requireAuth, trackDeviceFingerprint, ensureProfile, requirePaidWeb, apiLimiter, statsRouter);
+app.use('/api/xp', requireAuth, trackDeviceFingerprint, ensureProfile, requirePaidWeb, apiLimiter, xpRouter);
+app.use('/api/charts', requireAuth, trackDeviceFingerprint, ensureProfile, requirePaidWeb, generationLimiter, chartsRouter);
 
-// Admin routes (separate auth)
+// Admin routes. Every admin router is mounted inside adminRouter, behind its
+// single administrator check; only /api/admin/auth is reachable without it.
 app.use('/api/admin', adminRouter);
-app.use('/api/admin/moderation', adminModerationRouter);
-app.use('/api/admin/viral', adminViralRouter);
-app.use('/api/admin/circuit-breaker', adminCircuitBreakerRouter);
-
-// Test routes (for development/testing)
-if (process.env.NODE_ENV !== 'production') {
-  app.use('/api/test', requireAuth, testOpenRouterRouter);
-}
-
-// Static files
-app.use('/uploads', requireAuth, express.static(path.join(__dirname, 'uploads')));
-
-// Add refresh-token endpoint that accepts expired tokens - with rate limiting
-app.post('/api/auth/refresh-token', authLimiter, requireAuthForRefresh, async (req, res) => {
-  try {
-    // User is already attached by requireAuthForRefresh middleware
-    const user = req.user;
-
-    // Generate new session token
-    const { auth } = await import('./config/better-auth.config.js');
-    const session = await auth.createSession({
-      userId: user.id,
-      expiresIn: 30 * 24 * 60 * 60, // 30 days
-    });
-
-    // Tag the refreshed session with its platform so the web paywall continues
-    // to enforce after a token refresh (otherwise it defaults to 'mobile').
-    await tagSessionPlatform(session.token, detectPlatform(req));
-
-    res.json({
-      token: session.token,
-      expiresAt: session.expiresAt,
-      user: {
-        id: user.id,
-        email: user.email,
-        name: user.name,
-      },
-    });
-  } catch (error) {
-    logger.error('RefreshToken', 'Failed to refresh token:', error);
-    res.status(401).json({ error: 'Failed to refresh token' });
-  }
-});
 
 // Error handling - use sanitizeError middleware
 app.use(sanitizeError);
@@ -434,11 +476,8 @@ async function gracefulShutdown(signal) {
     console.log('[Shutdown] HTTP server closed');
 
     try {
-      // Clean up database connections
-      const { closeDatabase } = await import('./config/database.config.js');
-      await closeDatabase();
-      // Close the shared pg pool used by routes/middleware/utils.
-      const { closePool } = await import('./utils/pgPool.js');
+      // Close the one PostgreSQL pool everything shares.
+      const { closePool } = await import('./db/index.js');
       await closePool();
       console.log('[Shutdown] Database connections closed');
 

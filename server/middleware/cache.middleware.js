@@ -1,5 +1,7 @@
 import { getCache, setCache, deleteCache, clearCachePattern } from '../config/redis.config.js';
 import environments from '../config/environments.js';
+import { databaseStatus } from '../db/index.js';
+import { requestSawDbOutage, sendDbUnavailable } from '../db/http.js';
 
 // In-memory cache fallback
 const memoryCache = new Map();
@@ -15,6 +17,12 @@ setInterval(() => {
     }
   }
 }, environments.current.cache.checkPeriod * 1000);
+
+// What the browser is told. The copies kept here are cleared when the student
+// does something that changes them; a copy kept by the browser would not be,
+// and would show stale numbers until it expired. So the browser may store the
+// answer but has to ask again before using it.
+const BROWSER_CACHE_CONTROL = 'private, no-cache';
 
 // Cache key generator
 function generateCacheKey(req, prefix = 'api') {
@@ -49,6 +57,12 @@ function cacheMiddleware(options = {}) {
 
     const cacheKey = keyGenerator(req, prefix);
 
+    // The answer depends on who is asking. A browser files it under the URL
+    // alone, so without this the next account to sign in on that browser
+    // could be handed the previous account's copy.
+    res.vary('Authorization');
+    res.vary('Cookie');
+
     try {
       // Try to get from cache
       let cachedData = await getCache(cacheKey);
@@ -65,10 +79,16 @@ function cacheMiddleware(options = {}) {
       }
 
       if (cachedData) {
+        // A cached copy must not paper over an outage: while the database is
+        // known to be unreachable, say so and let the client retry.
+        if (databaseStatus().ok === false) {
+          return sendDbUnavailable(res);
+        }
+
         // Add cache headers
         res.set('X-Cache', 'HIT');
         res.set('X-Cache-Key', cacheKey);
-        res.set('Cache-Control', `private, max-age=${ttl}`);
+        res.set('Cache-Control', BROWSER_CACHE_CONTROL);
         
         return res.json(cachedData);
       }
@@ -78,8 +98,9 @@ function cacheMiddleware(options = {}) {
 
       // Override res.json to cache the response
       res.json = function(data) {
-        // Only cache successful responses
-        if (res.statusCode < 400) {
+        // Only cache successful responses, and never one produced while the
+        // database was failing (it may be an empty stand-in for real data).
+        if (res.statusCode < 400 && !requestSawDbOutage(req)) {
           // Try Redis first
           setCache(cacheKey, data, ttl).catch(err => {
             console.error('[Cache] Redis set error:', err);
@@ -93,7 +114,7 @@ function cacheMiddleware(options = {}) {
         // Add cache headers
         res.set('X-Cache', 'MISS');
         res.set('X-Cache-Key', cacheKey);
-        res.set('Cache-Control', `private, max-age=${ttl}`);
+        res.set('Cache-Control', BROWSER_CACHE_CONTROL);
 
         return originalJson(data);
       };

@@ -97,6 +97,32 @@ describe('ShareModal', () => {
     openSpy.mockRestore();
   });
 
+  it('offers the expiry choices in the shared Select and sends the chosen one', async () => {
+    const user = userEvent.setup();
+    renderModal();
+
+    const expires = await screen.findByLabelText(/expires after/i);
+    expect(expires.tagName).toBe('SELECT');
+    expect(expires).toHaveAttribute('data-testid', 'share-expires');
+    // The default (one week) is shown as selected.
+    expect(expires).toHaveValue(String(24 * 7));
+    expect(Array.from((expires as HTMLSelectElement).options).map((option) => option.textContent)).toEqual([
+      '1 hour',
+      '1 day',
+      '1 week',
+      '1 month',
+      'Never',
+    ]);
+
+    await user.selectOptions(expires, '1 hour');
+    expect(expires).toHaveValue('1');
+    await user.click(screen.getByRole('button', { name: /create share link/i }));
+
+    await waitFor(() =>
+      expect(sharingService.shareQuiz).toHaveBeenCalledWith('quiz-1', expect.objectContaining({ expiresIn: 1 }))
+    );
+  });
+
   it('tracks a copy_link event when the copy button is clicked', async () => {
     const user = userEvent.setup();
     renderModal();

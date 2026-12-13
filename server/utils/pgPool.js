@@ -1,29 +1,30 @@
-import pg from 'pg';
-import dotenv from 'dotenv';
-import logger from './serverLogger.js';
+import { getPool, query, connect, closePool as closeSharedPool } from '../db/index.js';
 
-dotenv.config();
-
-const { Pool } = pg;
-
-// Single shared Postgres pool for all direct (non-Supabase) queries. Importing
-// this everywhere avoids pool sprawl and per-request pools that exhaust the DB
-// connection limit. Note: Better Auth keeps its own pool in config/ — do not
-// route that through this one.
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false,
-  max: 20,
-});
-
-// Without this handler an idle-client error (e.g. a transient DB disconnect)
-// is emitted as an unhandled error and can crash the process.
-pool.on('error', (err) => {
-  logger.error('pgPool', 'Idle client error', err);
-});
+// Compatibility handle for code that imports a `pool` object. There is exactly
+// one PostgreSQL pool in the process (server/db/index.js); this object only
+// forwards to it, so importing it never opens a second set of connections.
+// New code should import `query` / `withTransaction` from '../db/index.js'.
+const pool = {
+  query(text, params) {
+    return query(text, params);
+  },
+  connect() {
+    return connect();
+  },
+  on(event, listener) {
+    getPool().on(event, listener);
+    return pool;
+  },
+  end() {
+    return closeSharedPool();
+  },
+  get totalCount() { return getPool().totalCount; },
+  get idleCount() { return getPool().idleCount; },
+  get waitingCount() { return getPool().waitingCount; },
+};
 
 export async function closePool() {
-  await pool.end();
+  await closeSharedPool();
 }
 
 export default pool;

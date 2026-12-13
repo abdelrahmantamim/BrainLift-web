@@ -6,8 +6,9 @@ import { Header } from './Header';
 import { cn } from '@/lib/utils';
 
 export const Layout: React.FC = () => {
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [isMobile, setIsMobile] = useState(false);
+  // Measured up front so a phone never flashes the desktop sidebar on first paint.
+  const [isMobile, setIsMobile] = useState(() => typeof window !== 'undefined' && window.innerWidth < 1024);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(isMobile);
   const [showMobileSidebar, setShowMobileSidebar] = useState(false);
 
   useEffect(() => {
@@ -55,6 +56,7 @@ export const Layout: React.FC = () => {
       <Header
         onMenuClick={toggleSidebar}
         showMenuButton={isMobile}
+        sidebarWidth={isMobile ? 'none' : sidebarCollapsed ? 'collapsed' : 'expanded'}
       />
 
       {/* Main Content */}
@@ -65,7 +67,7 @@ export const Layout: React.FC = () => {
           isMobile && "pb-20"
         )}
       >
-        <div className="relative z-10 p-4 lg:p-6">
+        <div className="relative z-10 min-w-0 p-3 sm:p-4 lg:p-6">
           <Outlet />
         </div>
       </main>

@@ -17,16 +17,22 @@ import {
   X,
   Move,
   Edit2,
-  ChevronLeft
+  ChevronLeft,
+  WifiOff
 } from 'lucide-react';
 import { FileItem } from '@/components/files/FileItem';
 import { FileUploadModal } from '@/components/files/FileUploadModal';
+import { UploadQueueList } from '@/components/files/UploadQueueList';
 import { useFiles } from '@/hooks/useFiles';
+import { useOnline, useUploadQueue } from '@/sync';
 import type { UploadedFile } from '@/types/file.types';
 import { cn } from '@/lib/utils';
 import toast from 'react-hot-toast';
 import { useChatContextStore } from '@/store/chatContextStore';
 import { useNavigate, useLocation } from 'react-router-dom';
+
+/** Deleting is not queued: a file removed here must really be gone from the account. */
+const DELETE_NEEDS_CONNECTION = 'Connect to the internet to delete files.';
 
 export const FilesPage: React.FC = () => {
   const [selectedFolder, setSelectedFolder] = useState<string | undefined>();
@@ -37,7 +43,7 @@ export const FilesPage: React.FC = () => {
   const [sortBy, setSortBy] = useState<'name' | 'date' | 'size'>('date');
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('desc');
   const [showSortMenu, setShowSortMenu] = useState(false);
-  const [showFileOptions, setShowFileOptions] = useState<{file: UploadedFile; options: Array<{icon: React.ElementType; label: string; action: () => void; danger?: boolean}>} | null>(null);
+  const [showFileOptions, setShowFileOptions] = useState<{file: UploadedFile; options: Array<{icon: React.ElementType; label: string; action: () => void; danger?: boolean; disabledReason?: string}>} | null>(null);
   const [renameModal, setRenameModal] = useState<{file: UploadedFile; newName: string} | null>(null);
   const [showMobileFolders, setShowMobileFolders] = useState(false);
 
@@ -45,6 +51,11 @@ export const FilesPage: React.FC = () => {
   const addFilesToChat = useChatContextStore((state) => state.addFiles);
   const navigate = useNavigate();
   const location = useLocation();
+  const online = useOnline();
+  const queuedUploads = useUploadQueue();
+  // Files chosen on this device that have not reached the server yet.
+  const queuedHere = selectedFolder ? queuedUploads.filter(upload => upload.folderId === selectedFolder) : queuedUploads;
+  const deleteDisabledReason = online ? undefined : DELETE_NEEDS_CONNECTION;
 
   // Filter and sort files
   const processedFiles = React.useMemo(() => {
@@ -62,8 +73,8 @@ export const FilesPage: React.FC = () => {
       );
     }
 
-    // Sort files
-    filtered.sort((a, b) => {
+    // Sort a copy: `files` is the query cache's own array
+    filtered = [...filtered].sort((a, b) => {
       let comparison = 0;
       switch (sortBy) {
         case 'name':
@@ -125,7 +136,8 @@ export const FilesPage: React.FC = () => {
         icon: Trash2,
         label: 'Delete',
         action: () => deleteFile(file.id),
-        danger: true
+        danger: true,
+        disabledReason: deleteDisabledReason
       }
     ];
 
@@ -177,6 +189,10 @@ export const FilesPage: React.FC = () => {
         navigate('/chat');
       }
     } else if (action === 'delete') {
+      if (!online) {
+        toast.error(DELETE_NEEDS_CONNECTION);
+        return;
+      }
       if (confirm(`Delete ${selectedFiles.size} files?`)) {
         selectedFiles.forEach(fileId => deleteFile(fileId));
         setSelectedFiles(new Set());
@@ -187,7 +203,7 @@ export const FilesPage: React.FC = () => {
   const currentFolder = folders.find(f => f.id === selectedFolder);
 
   return (
-    <div className="h-full flex flex-col p-4 lg:p-0">
+    <div className="h-full flex flex-col p-4 lg:p-0" data-testid="files-page">
       {/* Header */}
       <div className="mb-4 lg:mb-6">
         <div className="flex items-center justify-between mb-4 flex-wrap gap-2">
@@ -224,6 +240,7 @@ export const FilesPage: React.FC = () => {
             <button
               onClick={() => setShowUploadModal(true)}
               className="px-4 py-2 btn-gradient text-white font-heading font-semibold rounded-lg border-2 border-pg-navy shadow-clay-navy hover:shadow-clay-navy-hover hover:-translate-y-1 transition-all cursor-pointer flex items-center gap-2"
+              data-testid="files-upload-button"
             >
               <Upload className="w-4 h-4" />
               Upload
@@ -337,7 +354,10 @@ export const FilesPage: React.FC = () => {
                 </button>
                 <button
                   onClick={() => handleBulkAction('delete')}
-                  className="px-3 py-1 text-sm hover:bg-pg-coral/20 text-pg-coral rounded-lg transition-all cursor-pointer font-body"
+                  disabled={!online}
+                  title={deleteDisabledReason}
+                  className="px-3 py-1 text-sm hover:bg-pg-coral/20 text-pg-coral rounded-lg transition-all cursor-pointer font-body disabled:opacity-50 disabled:cursor-not-allowed"
+                  data-testid="files-bulk-delete"
                 >
                   <Trash2 className="w-4 h-4 inline mr-1" />
                   Delete
@@ -441,7 +461,21 @@ export const FilesPage: React.FC = () => {
 
         {/* Files Grid/List */}
         <div className="flex-1 border-2 border-pg-navy rounded-2xl bg-pg-surface shadow-clay-teal p-4 lg:p-6 overflow-y-auto">
-          {selectedFolder && folders.find(f => f.id === selectedFolder) && processedFiles.length === 0 && (
+          {!online && (
+            <p
+              className="mb-4 flex items-start gap-2 p-3 rounded-xl bg-pg-yellow/20 border-2 border-pg-navy/20 text-sm text-pg-text font-body"
+              data-testid="files-offline-note"
+            >
+              <WifiOff className="w-4 h-4 mt-0.5 flex-shrink-0" />
+              <span>
+                You're offline. You can still choose files to upload — they are saved on this device and sent when you're back online. {DELETE_NEEDS_CONNECTION}
+              </span>
+            </p>
+          )}
+
+          <UploadQueueList folderId={selectedFolder} />
+
+          {queuedHere.length === 0 && selectedFolder && folders.find(f => f.id === selectedFolder) && processedFiles.length === 0 && (
             <div className="flex flex-col items-center justify-center h-full text-center">
               <Folder className="w-16 h-16 text-pg-text-secondary mb-4" />
               <h3 className="text-xl font-heading font-bold text-pg-navy mb-2">Empty Folder</h3>
@@ -466,7 +500,9 @@ export const FilesPage: React.FC = () => {
                 </div>
               </div>
             ) : processedFiles.length === 0 ? (
-              <div className="flex flex-col items-center justify-center h-full text-center">
+              // Files waiting in the upload queue are listed above; "no files" would contradict them.
+              queuedHere.length > 0 && !searchQuery ? null : (
+              <div className="flex flex-col items-center justify-center h-full text-center" data-testid="files-empty">
                 <File className="w-16 h-16 text-pg-text-secondary mb-4" />
                 <h3 className="text-xl font-heading font-bold text-pg-navy mb-2">No files found</h3>
                 <p className="text-pg-text-secondary font-body mb-6">
@@ -481,10 +517,11 @@ export const FilesPage: React.FC = () => {
                   </button>
                 )}
               </div>
+              )
             ) : (
               <div className={cn(
                 viewMode === 'grid' ? "file-grid" : "space-y-2"
-              )}>
+              )} data-testid="files-list">
                   {processedFiles.map(file => (
                   <FileItem
                     key={file.id}
@@ -497,6 +534,7 @@ export const FilesPage: React.FC = () => {
                     onGenerateQuiz={handleGenerateQuiz}
                     onGenerateFlashcards={handleGenerateFlashcards}
                     isSelected={selectedFiles.has(file.id)}
+                    deleteDisabledReason={deleteDisabledReason}
                   />
                 ))}
               </div>
@@ -511,7 +549,7 @@ export const FilesPage: React.FC = () => {
         onClose={() => setShowUploadModal(false)}
         onUploadComplete={() => {
           setShowUploadModal(false);
-          // Files will be refreshed automatically via react-query
+          // The chosen files now show in the upload queue; the list refreshes as each one arrives.
         }}
         folderId={selectedFolder}
       />
@@ -542,15 +580,24 @@ export const FilesPage: React.FC = () => {
                       option.action();
                       setShowFileOptions(null);
                     }}
+                    disabled={Boolean(option.disabledReason)}
+                    title={option.disabledReason}
+                    data-testid={`file-option-${option.label.toLowerCase().replace(/\s+/g, '-')}`}
                     className={cn(
                       "w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-all font-body text-left cursor-pointer hover:-translate-y-0.5 border-2",
+                      "disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:translate-y-0",
                       option.danger
                         ? "hover:bg-pg-coral/20 text-pg-coral border-pg-coral/30"
                         : "hover:bg-pg-teal/10 text-pg-text border-pg-navy/20"
                     )}
                   >
-                    <Icon className="w-5 h-5" />
-                    <span>{option.label}</span>
+                    <Icon className="w-5 h-5 flex-shrink-0" />
+                    <span>
+                      {option.label}
+                      {option.disabledReason && (
+                        <span className="block text-xs text-pg-text-secondary">{option.disabledReason}</span>
+                      )}
+                    </span>
                   </button>
                 );
               })}

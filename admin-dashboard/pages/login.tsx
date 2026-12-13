@@ -24,8 +24,8 @@ export default function Login() {
       await login(email, password)
       toast.success('Login successful!')
       router.push('/')
-    } catch (error: any) {
-      toast.error(error.message || 'Login failed')
+    } catch (error) {
+      toast.error(error instanceof Error && error.message ? error.message : 'Login failed')
     } finally {
       setLoading(false)
     }

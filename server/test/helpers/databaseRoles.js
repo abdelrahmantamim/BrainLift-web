@@ -1,4 +1,6 @@
-// Native PostgreSQL has none of Supabase's built-in roles on a fresh cluster.
+// The legacy database was hosted where the roles anon / authenticated / service_role
+// exist by default; a fresh PostgreSQL cluster has none of them, so the legacy
+// fixture creates them.
 // Serialize setup across independently running test files; role creation is global.
 export async function ensureTestDatabaseRoles(client) {
   await client.query(`DO $$ BEGIN

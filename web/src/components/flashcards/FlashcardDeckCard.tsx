@@ -1,347 +1,313 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import ReactDOM from 'react-dom';
 import {
-  MoreVertical,
-  Play,
-  Trash2,
-  Edit3,
-  Share2,
+  CheckCircle2,
   Clock,
-  Layers,
-  CheckCircle,
+  Eye,
   FileDown,
+  GitCompareArrows,
+  HardDrive,
+  Layers,
   Loader2,
+  MoreVertical,
+  Pencil,
+  Play,
+  Share2,
+  TextCursorInput,
+  Trash2,
 } from 'lucide-react';
-import type { FlashcardDeck } from '@/types/flashcard.types';
+import type { Deck } from '@/sync';
 import { cn } from '@/lib/utils';
-import { safeFormatDistanceToNow } from '@/utils/dateUtils';
-import { ShareModal } from '@/components/common/ShareModal';
-import { flashcardService } from '@/services/flashcard.service';
-import { pdfService } from '@/services/pdf.service';
-import toast from 'react-hot-toast';
+import { categoryLabel } from './deckCategories';
+import { TagList } from './TagList';
 
-interface FlashcardDeckCardProps {
-  deck: FlashcardDeck;
-  onStudy: (deck: FlashcardDeck) => void;
-  onReview?: (deck: FlashcardDeck) => void;
-  onDelete: (deck: FlashcardDeck) => void;
-  onRename: (deck: FlashcardDeck) => void;
-  onShare?: (deck: FlashcardDeck) => void;
-  onClick?: (deck: FlashcardDeck) => void;
+export interface FlashcardDeckCardProps {
+  deck: Deck;
   viewMode?: 'grid' | 'list';
+  /** Sharing and PDF export need the server. */
+  online?: boolean;
+  /** True while this deck's PDF is being generated. */
+  exporting?: boolean;
+  onStart: (deck: Deck) => void;
+  onEdit: (deck: Deck) => void;
+  onBrowse: (deck: Deck) => void;
+  onRename: (deck: Deck) => void;
+  onShare: (deck: Deck) => void;
+  onExport: (deck: Deck) => void;
+  onDelete: (deck: Deck) => void;
 }
 
-// Rotating shadow colors for visual variety
+// Rotating shadow colors for visual variety, stable per deck.
 const shadowColors = ['shadow-clay-coral', 'shadow-clay-teal', 'shadow-clay-yellow', 'shadow-clay-lilac'];
 
+function shadowFor(id: string): string {
+  let hash = 0;
+  for (let i = 0; i < id.length; i += 1) hash = (hash * 31 + id.charCodeAt(i)) >>> 0;
+  return shadowColors[hash % shadowColors.length];
+}
+
+interface MenuItemProps {
+  testId: string;
+  icon: React.ReactNode;
+  label: string;
+  onSelect: () => void;
+  disabled?: boolean;
+  hint?: string;
+  danger?: boolean;
+}
+
+function MenuItem({ testId, icon, label, onSelect, disabled, hint, danger }: MenuItemProps) {
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      data-testid={testId}
+      disabled={disabled}
+      title={hint}
+      onClick={onSelect}
+      className={cn(
+        'flex min-h-[44px] w-full items-center gap-2 px-4 py-2 text-left font-body text-sm transition-colors',
+        'hover:bg-pg-cream focus-visible:bg-pg-cream focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50',
+        danger ? 'text-pg-coral' : 'text-pg-text',
+      )}
+    >
+      <span className="flex h-4 w-4 shrink-0 items-center justify-center">{icon}</span>
+      <span className="min-w-0 flex-1">
+        {label}
+        {hint && <span className="block text-xs text-pg-text-secondary">{hint}</span>}
+      </span>
+    </button>
+  );
+}
+
+/**
+ * One deck in the list. The same layout serves the grid and the list view
+ * (the list view is only more compact): title, what it is about, how much is
+ * due, then Start and Edit as two full-width rows. Everything is reachable
+ * by touch — nothing appears only on hover.
+ */
 export const FlashcardDeckCard: React.FC<FlashcardDeckCardProps> = ({
   deck,
-  onStudy,
-  onDelete,
-  onRename,
-  onClick,
   viewMode = 'grid',
+  online = true,
+  exporting = false,
+  onStart,
+  onEdit,
+  onBrowse,
+  onRename,
+  onShare,
+  onExport,
+  onDelete,
 }) => {
-  const [showMenu, setShowMenu] = useState(false);
-  const [showShareModal, setShowShareModal] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(null);
-  const [isExportingPDF, setIsExportingPDF] = useState(false);
-  const menuBtnRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const menuListRef = useRef<HTMLDivElement>(null);
 
-  const handleExportPDF = async (e: React.MouseEvent) => {
-    e.stopPropagation();
-    setShowMenu(false);
-    setIsExportingPDF(true);
-    try {
-      const deckData = await flashcardService.getDeck(deck.id);
-      const blob = await pdfService.generatePDF({
-        content: JSON.stringify({
-          title: deck.name,
-          cards: deckData.cards.map((c: { question: string; answer: string }) => ({
-            front: c.question,
-            back: c.answer,
-          })),
-        }),
-        type: 'flashcards',
-        title: deck.name,
-      });
-      pdfService.downloadPDF(blob, `flashcards-${deck.name.toLowerCase().replace(/\s+/g, '-')}.pdf`);
-      toast.success('PDF downloaded');
-    } catch {
-      toast.error('Failed to export PDF');
-    } finally {
-      setIsExportingPDF(false);
+  /** Puts the menu next to its button, wherever the button is on screen right now. */
+  const placeMenu = useCallback(() => {
+    const button = menuRef.current;
+    const list = menuListRef.current;
+    if (!button || !list) return;
+    const rect = button.getBoundingClientRect();
+    // The button has been scrolled off the screen: nothing left to hang the menu on.
+    if (rect.bottom < 0 || rect.top > window.innerHeight) {
+      setMenuOpen(false);
+      return;
     }
-  };
+    const width = list.offsetWidth;
+    const height = list.offsetHeight;
+    // Right-aligned under the button, but never off either edge of a narrow screen.
+    const maxLeft = Math.max(8, window.innerWidth - width - 8);
+    // Below the button when there is room, otherwise above it.
+    const below = rect.bottom + 4;
+    const top = below + height <= window.innerHeight - 8 ? below : Math.max(8, rect.top - 4 - height);
+    const left = Math.min(Math.max(8, rect.right - width), maxLeft);
+    setMenuPos((current) => (current && current.top === top && current.left === left ? current : { top, left }));
+  }, []);
 
-  const hasDueCards = (deck.dueCount ?? 0) > 0;
-  const percentageDue = (deck.cardCount ?? 0) > 0 ? ((deck.dueCount ?? 0) / (deck.cardCount ?? 0)) * 100 : 0;
-
-  // Consistent shadow color per deck based on deck ID
-  const shadowColor = shadowColors[parseInt(deck.id?.substring(0, 8) || '0', 16) % shadowColors.length];
+  // The menu is drawn over the page, not inside the card: it stays whole and
+  // on top of the header and the bottom bar wherever the card is on screen.
+  // It is rendered invisibly first, measured here, then placed.
+  useLayoutEffect(() => {
+    if (!menuOpen) {
+      setMenuPos(null);
+      return;
+    }
+    placeMenu();
+  }, [menuOpen, placeMenu]);
 
   useEffect(() => {
-    if (showMenu && menuBtnRef.current) {
-      const rect = menuBtnRef.current.getBoundingClientRect();
-      setMenuPos({ top: rect.bottom + 4, left: rect.right });
-    }
-  }, [showMenu]);
+    if (!menuOpen) return undefined;
+    const close = () => setMenuOpen(false);
+    const onPointerDown = (event: Event) => {
+      const target = event.target as Node;
+      if (menuRef.current?.contains(target) || menuListRef.current?.contains(target)) return;
+      close();
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') close();
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    // A fixed-position menu would drift away from its button on scroll or
+    // resize: it follows the button instead. (Closing here would also close a
+    // menu opened while the page is still gliding to a stop.)
+    window.addEventListener('resize', placeMenu);
+    window.addEventListener('scroll', placeMenu, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('resize', placeMenu);
+      window.removeEventListener('scroll', placeMenu, true);
+    };
+  }, [menuOpen, placeMenu]);
 
-  const dropdownMenu = showMenu && menuPos ? ReactDOM.createPortal(
-    <>
-      <div
-        className="fixed inset-0 z-[9998]"
-        onClick={(e) => {
-          e.stopPropagation();
-          setShowMenu(false);
-        }}
-      />
-      <div
-        className="fixed z-[9999] bg-pg-surface border-2 border-pg-navy rounded-xl shadow-clay-coral overflow-hidden min-w-[160px]"
-        style={{ top: menuPos.top, left: menuPos.left - 160 }}
-      >
-        <button
-          onClick={(e) => {
-            e.stopPropagation();
-            onRename(deck);
-            setShowMenu(false);
-          }}
-          className="flex items-center gap-2 w-full px-4 py-2 hover:bg-pg-cream transition-colors text-left font-body text-pg-navy"
-        >
-          <Edit3 className="w-4 h-4" />
-          Rename
-        </button>
-        <button
-          onClick={(e) => {
-            e.stopPropagation();
-            setShowShareModal(true);
-            setShowMenu(false);
-          }}
-          className="flex items-center gap-2 w-full px-4 py-2 hover:bg-pg-cream transition-colors text-left font-body text-pg-navy"
-        >
-          <Share2 className="w-4 h-4" />
-          Share
-        </button>
-        <button
-          onClick={handleExportPDF}
-          disabled={isExportingPDF}
-          className="flex items-center gap-2 w-full px-4 py-2 hover:bg-pg-cream transition-colors text-left font-body text-pg-navy disabled:opacity-50"
-        >
-          {isExportingPDF ? <Loader2 className="w-4 h-4 animate-spin" /> : <FileDown className="w-4 h-4" />}
-          {isExportingPDF ? 'Exporting...' : 'Export PDF'}
-        </button>
-        <button
-          onClick={(e) => {
-            e.stopPropagation();
-            onDelete(deck);
-            setShowMenu(false);
-          }}
-          className="flex items-center gap-2 w-full px-4 py-2 hover:bg-pg-cream transition-colors text-left font-body text-pg-coral"
-        >
-          <Trash2 className="w-4 h-4" />
-          Delete
-        </button>
-      </div>
-    </>,
-    document.getElementById('modal-root') as HTMLElement
-  ) : null;
+  const choose = (action: (deck: Deck) => void) => () => {
+    setMenuOpen(false);
+    action(deck);
+  };
 
-  if (viewMode === 'list') {
-    return (
-      <div
-        className={cn("border-3 border-pg-navy rounded-2xl bg-pg-surface group hover:translate-y-[-2px] transition-[transform,box-shadow] duration-200 cursor-pointer", shadowColor)}
-        onClick={() => onClick?.(deck)}
-      >
-        <div className="p-4 flex items-center gap-4">
-          {/* Icon */}
-          <div className="w-12 h-12 rounded-lg bg-pg-teal/20 border-2 border-pg-navy flex items-center justify-center flex-shrink-0">
-            <Layers className="w-6 h-6 text-pg-teal" />
-          </div>
-
-          {/* Content */}
-          <div className="flex-1 min-w-0">
-            <div className="flex items-center gap-2 mb-1">
-              <h3 className="font-heading text-lg text-pg-navy truncate">{deck.name}</h3>
-              {deck.category && deck.category !== 'general' && (
-                <span className="bg-pg-lilac/20 border border-pg-navy/30 rounded-full px-2 py-0.5 text-xs font-body text-pg-lilac">
-                  {deck.category}
-                </span>
-              )}
-            </div>
-            <div className="flex items-center gap-4 text-sm font-body text-pg-text-secondary">
-              <span className="bg-pg-yellow/20 border-2 border-pg-navy rounded-full px-3 py-1 font-heading text-sm text-pg-navy">{deck.cardCount ?? 0} cards</span>
-              {hasDueCards && (
-                <span className="text-pg-yellow">{deck.dueCount ?? 0} due</span>
-              )}
-              {deck.tags && deck.tags.length > 0 && (
-                <div className="flex gap-1">
-                  {deck.tags.slice(0, 2).map((tag, i) => (
-                    <span key={i} className="bg-pg-lilac/20 border border-pg-navy/30 rounded-full px-2 py-0.5 text-xs font-body">
-                      {tag}
-                    </span>
-                  ))}
-                  {deck.tags.length > 2 && (
-                    <span className="text-xs font-body">+{deck.tags.length - 2}</span>
-                  )}
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Actions */}
-          <div className="flex items-center gap-2">
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                onStudy(deck);
-              }}
-              className={cn(
-                "px-4 py-2 font-body font-medium border-2 border-pg-navy rounded-xl transition-all duration-200 hover:translate-y-[-2px]",
-                hasDueCards
-                  ? "bg-pg-yellow text-pg-navy"
-                  : "btn-gradient"
-              )}
-            >
-              {hasDueCards ? 'Study' : 'Review'}
-            </button>
-
-            <button
-              ref={menuBtnRef}
-              onClick={(e) => {
-                e.stopPropagation();
-                setShowMenu(!showMenu);
-              }}
-              className="p-2 rounded-lg hover:bg-pg-cream transition-colors"
-            >
-              <MoreVertical className="w-4 h-4" />
-            </button>
-            {dropdownMenu}
-          </div>
-        </div>
-
-        {/* Share Modal */}
-        <ShareModal
-          isOpen={showShareModal}
-          onClose={() => setShowShareModal(false)}
-          contentType="flashcards"
-          contentId={deck.id}
-          title={deck.name ?? 'Untitled Deck'}
-        />
-      </div>
-    );
-  }
+  const name = deck.name?.trim() ? deck.name : 'Untitled deck';
+  const cardCount = deck.cardCount ?? 0;
+  const dueCount = deck.dueCount ?? 0;
+  const compact = viewMode === 'list';
+  const category = deck.category && deck.category !== 'general' ? categoryLabel(deck.category) : '';
+  const offlineHint = online ? undefined : 'Needs a connection';
 
   return (
-    <div
-      className={cn("border-3 border-pg-navy rounded-2xl bg-pg-surface group hover:translate-y-[-2px] transition-[transform,box-shadow] duration-200 cursor-pointer", shadowColor)}
-      onClick={() => onClick?.(deck)}
+    <article
+      data-testid="deck-card"
+      data-deck-id={deck.id}
+      data-view={viewMode}
+      aria-label={name}
+      className={cn(
+        'relative flex min-w-0 flex-col rounded-2xl border-3 border-pg-navy bg-pg-surface',
+        shadowFor(deck.id),
+        compact ? 'gap-2 p-3 sm:p-4' : 'gap-3 p-4 sm:p-5',
+      )}
     >
-      <div className="p-6">
-        {/* Header */}
-        <div className="flex items-start justify-between mb-4">
-          <div className="flex-1 min-w-0">
-            <h3 className="font-heading text-lg text-pg-navy truncate mb-1">{deck.name}</h3>
-            {deck.fileName && (
-              <p className="text-sm font-body text-pg-text-secondary truncate">From: {deck.fileName}</p>
-            )}
-          </div>
-
-          {/* Actions Menu */}
-          <button
-            ref={menuBtnRef}
-            onClick={(e) => {
-              e.stopPropagation();
-              setShowMenu(!showMenu);
-            }}
-            className="p-2 rounded-lg hover:bg-pg-cream transition-colors opacity-0 group-hover:opacity-100"
+      <header className="flex min-w-0 items-start gap-2">
+        <div className="min-w-0 flex-1">
+          <h3
+            data-testid="deck-name"
+            title={name}
+            className="line-clamp-2 break-words font-heading text-lg leading-snug text-pg-navy [overflow-wrap:anywhere]"
           >
-            <MoreVertical className="w-4 h-4" />
+            {name}
+          </h3>
+          {deck.fileName && (
+            <p className="truncate font-body text-sm text-pg-text-secondary" title={`From ${deck.fileName}`}>
+              From {deck.fileName}
+            </p>
+          )}
+        </div>
+
+        <div ref={menuRef} className="relative shrink-0">
+          <button
+            type="button"
+            data-testid="deck-menu"
+            aria-label={`More actions for ${name}`}
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            onClick={() => setMenuOpen((open) => !open)}
+            className="flex h-11 w-11 items-center justify-center rounded-xl border-2 border-pg-border bg-pg-surface text-pg-text transition-colors hover:bg-pg-cream focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pg-teal"
+          >
+            {exporting ? <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" /> : <MoreVertical className="h-5 w-5" aria-hidden="true" />}
           </button>
-          {dropdownMenu}
-        </div>
-
-        {/* Category and Tags */}
-        {(deck.category || deck.tags?.length) && (
-          <div className="flex flex-wrap items-center gap-2 mb-3">
-            {deck.category && deck.category !== 'general' && (
-              <span className="bg-pg-lilac/20 border border-pg-navy/30 rounded-full px-2 py-0.5 text-xs font-body text-pg-lilac">
-                {deck.category}
-              </span>
-            )}
-            {deck.tags?.map((tag, i) => (
-              <span key={i} className="bg-pg-lilac/20 border border-pg-navy/30 rounded-full px-2 py-0.5 text-xs font-body text-pg-text-secondary">
-                {tag}
-              </span>
-            ))}
-          </div>
-        )}
-
-        {/* Stats */}
-        <div className="flex items-center gap-4 mb-4 text-sm font-body">
-          <div className="flex items-center gap-1 text-pg-text-secondary">
-            <Layers className="w-4 h-4" />
-            <span className="bg-pg-yellow/20 border-2 border-pg-navy rounded-full px-3 py-1 font-heading text-sm text-pg-navy">{deck.cardCount ?? 0} cards</span>
-          </div>
-
-          {hasDueCards && (
-            <div className="flex items-center gap-1 text-pg-yellow">
-              <Clock className="w-4 h-4" />
-              <span>{deck.dueCount ?? 0} due</span>
-            </div>
-          )}
-
-          {deck.lastReviewed && (
-            <div className="flex items-center gap-1 text-pg-text-secondary">
-              <CheckCircle className="w-4 h-4" />
-              <span className="text-xs">{safeFormatDistanceToNow(deck.lastReviewed, { addSuffix: true })}</span>
-            </div>
-          )}
-        </div>
-
-        {/* Progress Bar */}
-        {(deck.cardCount ?? 0) > 0 && (
-          <div className="mb-4">
-            <div className="flex justify-between text-xs font-body text-pg-text-secondary mb-1">
-              <span>Progress</span>
-              <span>{(deck.cardCount ?? 0) - (deck.dueCount ?? 0)} / {deck.cardCount ?? 0} mastered</span>
-            </div>
-            <div className="relative h-2 bg-pg-cream rounded-full overflow-hidden border-2 border-pg-navy">
-              <div
-                className={cn(
-                  "absolute inset-y-0 left-0 transition-all duration-300",
-                  hasDueCards
-                    ? "bg-pg-yellow"
-                    : "bg-pg-teal"
-                )}
-                style={{ width: `${100 - percentageDue}%` }}
+          {menuOpen && ReactDOM.createPortal(
+            <div
+              ref={menuListRef}
+              role="menu"
+              aria-label={`Actions for ${name}`}
+              className="fixed z-[9999] w-56 max-w-[calc(100vw-1rem)] overflow-hidden rounded-xl border-2 border-pg-navy bg-pg-surface shadow-clay-navy"
+              style={menuPos ? { top: menuPos.top, left: menuPos.left } : { top: 0, left: 0, visibility: 'hidden' }}
+            >
+              <MenuItem testId="deck-menu-rename" icon={<TextCursorInput className="h-4 w-4" />} label="Rename" onSelect={choose(onRename)} />
+              <MenuItem testId="deck-menu-browse" icon={<Eye className="h-4 w-4" />} label="Browse all cards" onSelect={choose(onBrowse)} disabled={cardCount === 0} />
+              <MenuItem testId="deck-menu-share" icon={<Share2 className="h-4 w-4" />} label="Share" onSelect={choose(onShare)} disabled={!online} hint={offlineHint} />
+              <MenuItem
+                testId="deck-menu-export"
+                icon={<FileDown className="h-4 w-4" />}
+                label={exporting ? 'Exporting…' : 'Export PDF'}
+                onSelect={choose(onExport)}
+                disabled={!online || exporting || cardCount === 0}
+                hint={offlineHint}
               />
-            </div>
-          </div>
-        )}
-
-        {/* Action Buttons */}
-        <div className="flex gap-2">
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              onClick?.(deck);
-            }}
-            className="w-full py-3 btn-gradient font-heading rounded-xl text-white flex items-center justify-center gap-2 hover:translate-y-[-2px] transition-transform"
-          >
-            <Play className="w-5 h-5" />
-            Start Study
-          </button>
+              <MenuItem testId="deck-menu-delete" icon={<Trash2 className="h-4 w-4" />} label="Delete" onSelect={choose(onDelete)} danger />
+            </div>,
+            document.getElementById('modal-root') ?? document.body,
+          )}
         </div>
-      </div>
+      </header>
 
-      {/* Share Modal */}
-      <ShareModal
-        isOpen={showShareModal}
-        onClose={() => setShowShareModal(false)}
-        contentType="flashcards"
-        contentId={deck.id}
-        title={deck.name ?? 'Untitled Deck'}
-      />
-    </div>
+      {(category || deck.tags.length > 0) && (
+        <div className="flex min-w-0 flex-col gap-1.5">
+          {category && (
+            <span
+              data-testid="deck-category"
+              title={category}
+              className="inline-block max-w-full self-start truncate rounded-full border border-pg-border/40 bg-pg-teal/15 px-2 py-0.5 font-body text-xs font-semibold text-pg-text"
+            >
+              {category}
+            </span>
+          )}
+          <TagList tags={deck.tags} />
+        </div>
+      )}
+
+      <ul className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 font-body text-sm text-pg-text-secondary">
+        <li className="flex items-center gap-1.5">
+          <Layers className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span data-testid="deck-card-count">
+            {cardCount} {cardCount === 1 ? 'card' : 'cards'}
+          </span>
+        </li>
+        {cardCount > 0 && (
+          <li
+            data-testid="deck-due"
+            data-due={dueCount}
+            className={cn('flex items-center gap-1.5', dueCount > 0 && 'font-semibold text-pg-text')}
+          >
+            {dueCount > 0 ? <Clock className="h-4 w-4 shrink-0" aria-hidden="true" /> : <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />}
+            <span>{dueCount > 0 ? `${dueCount} due` : 'All caught up'}</span>
+          </li>
+        )}
+        {deck.conflictCount > 0 && (
+          <li data-testid="deck-to-review" className="flex items-center gap-1.5 font-semibold text-pg-text">
+            <GitCompareArrows className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{deck.conflictCount} to review</span>
+          </li>
+        )}
+        {deck.pending && (
+          <li data-testid="deck-pending" className="flex items-center gap-1.5" title="Your changes are safe on this device and will be sent when the connection is back.">
+            <HardDrive className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>Saved on this device</span>
+          </li>
+        )}
+      </ul>
+
+      {/* Two rows, each as wide as the card: never side by side, never cut off. */}
+      <div className={cn('mt-auto flex flex-col gap-2', compact ? 'pt-1' : 'pt-2')}>
+        <button
+          type="button"
+          data-testid="card-start"
+          onClick={() => onStart(deck)}
+          className="pg-btn pg-btn-coral w-full justify-center"
+        >
+          <Play className="h-5 w-5 shrink-0" aria-hidden="true" />
+          Start
+        </button>
+        <button
+          type="button"
+          data-testid="card-edit"
+          onClick={() => onEdit(deck)}
+          className="pg-btn pg-btn-outline w-full justify-center"
+        >
+          <Pencil className="h-5 w-5 shrink-0" aria-hidden="true" />
+          Edit
+        </button>
+      </div>
+    </article>
   );
 };

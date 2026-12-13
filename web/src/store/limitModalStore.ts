@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { registerResettable } from './resetRegistry';
 
 export interface LimitModalParams {
   limitType: string;
@@ -23,3 +24,6 @@ export const useLimitModalStore = create<LimitModalState>()((set) => ({
   open: (params) => set({ isOpen: true, params }),
   close: () => set({ isOpen: false, params: null }),
 }));
+
+// The open modal quotes the signed-in user's usage numbers.
+registerResettable(() => useLimitModalStore.getState().close());

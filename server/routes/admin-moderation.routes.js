@@ -1,6 +1,6 @@
 import express from 'express';
 import { requireAdminAuth } from '../middleware/adminAuth.middleware.js';
-import { getSupabase } from '../config/services.config.js';
+import { getDb } from '../config/services.config.js';
 import logger from '../utils/serverLogger.js';
 
 const router = express.Router();
@@ -9,9 +9,9 @@ const router = express.Router();
 router.get('/queue', requireAdminAuth, async (req, res) => {
   try {
     const { status = 'pending', severity, limit = 50, offset = 0 } = req.query;
-    const supabase = getSupabase();
+    const db = getDb();
     
-    let query = supabase
+    let query = db
       .from('moderation_queue')
       .select(`
         *,
@@ -52,9 +52,9 @@ router.get('/queue', requireAdminAuth, async (req, res) => {
 router.get('/stats', requireAdminAuth, async (req, res) => {
   try {
     const { days = 7 } = req.query;
-    const supabase = getSupabase();
+    const db = getDb();
     
-    const { data: stats, error } = await supabase
+    const { data: stats, error } = await db
       .rpc('get_moderation_stats', { p_days: parseInt(days) });
     
     if (error) {
@@ -84,7 +84,7 @@ router.post('/review/:id', requireAdminAuth, async (req, res) => {
     const { id } = req.params;
     const { action, notes, suspendContent } = req.body;
     const reviewerId = req.userId;
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Validate action
     if (!['approve', 'reject', 'flag'].includes(action)) {
@@ -92,7 +92,7 @@ router.post('/review/:id', requireAdminAuth, async (req, res) => {
     }
     
     // Get the moderation item
-    const { data: item, error: fetchError } = await supabase
+    const { data: item, error: fetchError } = await db
       .from('moderation_queue')
       .select('*')
       .eq('id', id)
@@ -105,7 +105,7 @@ router.post('/review/:id', requireAdminAuth, async (req, res) => {
     // Update moderation queue item
     const newStatus = action === 'approve' ? 'approved' : action === 'reject' ? 'rejected' : 'flagged';
     
-    const { error: updateError } = await supabase
+    const { error: updateError } = await db
       .from('moderation_queue')
       .update({
         status: newStatus,
@@ -126,7 +126,7 @@ router.post('/review/:id', requireAdminAuth, async (req, res) => {
       
       if (suspendContent) {
         // Suspend the content
-        await supabase
+        await db
           .from(table)
           .update({
             is_suspended: true,
@@ -136,7 +136,7 @@ router.post('/review/:id', requireAdminAuth, async (req, res) => {
           .eq('id', item.content_id);
           
         // Also suspend any share links
-        await supabase
+        await db
           .from('shareable_links')
           .update({
             is_active: false,
@@ -148,7 +148,7 @@ router.post('/review/:id', requireAdminAuth, async (req, res) => {
         logger.info('AdminModeration', `Admin suspended ${item.content_type} ${item.content_id}`);
       } else if (action === 'approve') {
         // Unsuspend the content if approving
-        await supabase
+        await db
           .from(table)
           .update({
             is_suspended: false,
@@ -158,7 +158,7 @@ router.post('/review/:id', requireAdminAuth, async (req, res) => {
           .eq('id', item.content_id);
           
         // Reactivate share links
-        await supabase
+        await db
           .from('shareable_links')
           .update({
             is_active: true,
@@ -186,7 +186,7 @@ router.post('/review/:id', requireAdminAuth, async (req, res) => {
 router.get('/content/:type/:id', requireAdminAuth, async (req, res) => {
   try {
     const { type, id } = req.params;
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Validate type
     if (!['quiz', 'flashcards'].includes(type)) {
@@ -196,7 +196,7 @@ router.get('/content/:type/:id', requireAdminAuth, async (req, res) => {
     const table = type === 'quiz' ? 'quizzes' : 'flashcard_decks';
     
     // Get content
-    const { data: content, error } = await supabase
+    const { data: content, error } = await db
       .from(table)
       .select('*')
       .eq('id', id)
@@ -209,7 +209,7 @@ router.get('/content/:type/:id', requireAdminAuth, async (req, res) => {
     // If flashcards, also get the cards
     let cards = null;
     if (type === 'flashcards') {
-      const { data: flashcards } = await supabase
+      const { data: flashcards } = await db
         .from('flashcards')
         .select('*')
         .eq('deck_id', id)

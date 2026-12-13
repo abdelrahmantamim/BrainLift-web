@@ -1,108 +1,115 @@
-// Auth middleware for Better Auth (ESM version)
-// Uses custom session retrieval as workaround for Better Auth getSession issues
+// Request authentication.
+//
+// A request is authenticated by its session token (bearer header or cookie),
+// looked up in the `session` table on every request. After `requireAuth`:
+//   req.user    { id, email, name, role, emailVerified, … }
+//   req.userId  === req.user.id — the one canonical user id (a UUID string)
+//   req.session { id, token, userId, expiresAt, platform }
+//
+// A database that cannot be reached is answered with a retryable 503. It is
+// never reported as 401: clients sign the user out on 401, and an outage must
+// not sign anyone out.
 
-import { auth } from '../config/better-auth.config.js';
+import { isDbUnavailable, sendDbUnavailable, SERVICE_UNAVAILABLE_BODY } from '../db/http.js';
 import logger from '../utils/serverLogger.js';
 import { getSessionByToken, getExpiredSessionByToken, extractToken } from '../utils/better-auth-session.js';
 
-// Main auth middleware using Better Auth's session management
-export const authMiddleware = async (req, res, next) => {
-  try {
-    // Extract token from request
-    const token = extractToken(req);
-    
-    if (!token) {
-      return res.status(401).json({ 
-        error: { message: 'Authentication required' } 
-      });
-    }
-    
-    // Use custom session retrieval as workaround
-    const sessionData = await getSessionByToken(token);
-    
-    if (!sessionData || !sessionData.user) {
-      return res.status(401).json({ 
-        error: { message: 'Invalid or expired session' } 
-      });
-    }
-    
-    // Set user and session on request
-    req.user = sessionData.user;
-    req.session = sessionData.session;
-    req.userId = sessionData.user.id; // For backwards compatibility
-    
-    next();
-  } catch (error) {
-    console.error('[Auth] Middleware error:', error);
-    return res.status(500).json({ 
-      error: { message: 'Authentication error' } 
-    });
+/** The app-wide "try again shortly" answer (503 + Retry-After) for an unreachable dependency. */
+export function sendServiceUnavailable(res) {
+  return sendDbUnavailable(res);
+}
+
+/**
+ * True for errors that mean "a dependency is down right now" — the database,
+ * or a sign-in provider — as opposed to a bug or bad input.
+ */
+export function isServiceUnavailable(error) {
+  return Boolean(error) && (error.code === 'SERVICE_UNAVAILABLE' || isDbUnavailable(error));
+}
+
+// Set once the session lookup has run for this request, so the admin check
+// knows `req.user.role` was read from the database just now.
+const AUTHENTICATED = Symbol('authenticated');
+
+/**
+ * Look up the session a request presents and attach it to `req`.
+ * @returns {Promise<{ ok: true } | { ok: false, status: number, body: object }>}
+ *          on failure, `status` 503 means "could not check", 401 means "not signed in"
+ */
+export async function authenticateRequest(req, { allowRecentlyExpired = false } = {}) {
+  const token = extractToken(req);
+  if (!token) {
+    return { ok: false, status: 401, body: { error: { message: 'Authentication required', code: 'AUTH_REQUIRED' } } };
   }
-};
 
-// Wrapper for requireAuth to maintain compatibility
-export const requireAuth = authMiddleware;
-
-// Wrapper for requireAuthForRefresh
-// Accepts expired sessions so that token refresh can work when the session just expired
-export const requireAuthForRefresh = async (req, res, next) => {
+  let sessionData;
   try {
-    const token = extractToken(req);
-
-    if (!token) {
-      return res.status(401).json({
-        error: { message: 'Authentication required' }
-      });
-    }
-
-    // First try normal session lookup (non-expired)
-    let sessionData = await getSessionByToken(token);
-
-    if (!sessionData || !sessionData.user) {
-      // Fall back: look up session even if expired (within 7 day grace period)
+    sessionData = await getSessionByToken(token);
+    if (!sessionData && allowRecentlyExpired) {
       sessionData = await getExpiredSessionByToken(token);
     }
-
-    if (!sessionData || !sessionData.user) {
-      return res.status(401).json({
-        error: { message: 'Invalid or expired session' }
-      });
+  } catch (error) {
+    if (isServiceUnavailable(error)) {
+      return { ok: false, status: 503, body: SERVICE_UNAVAILABLE_BODY };
     }
-
-    req.user = sessionData.user;
-    req.session = sessionData.session;
-    req.userId = sessionData.user.id;
-
-    next();
-  } catch (error) {
-    console.error('[Auth] RefreshAuth middleware error:', error);
-    return res.status(500).json({
-      error: { message: 'Authentication error' }
-    });
+    logger.error('Auth', 'Session lookup failed:', error);
+    return { ok: false, status: 500, body: { error: { message: 'Authentication error', code: 'AUTH_ERROR' } } };
   }
+
+  if (!sessionData || !sessionData.user) {
+    return { ok: false, status: 401, body: { error: { message: 'Invalid or expired session', code: 'INVALID_SESSION' } } };
+  }
+
+  req.user = sessionData.user;
+  req.session = sessionData.session;
+  req.userId = sessionData.user.id;
+  req.profileExists = sessionData.profileExists;
+  req[AUTHENTICATED] = true;
+  return { ok: true };
+}
+
+async function authenticate(req, res, options) {
+  const outcome = await authenticateRequest(req, options);
+  if (outcome.ok) return true;
+  if (outcome.status === 503) sendDbUnavailable(res);
+  else res.status(outcome.status).json(outcome.body);
+  return false;
+}
+
+export const requireAuth = async (req, res, next) => {
+  if (await authenticate(req, res)) next();
 };
 
-// Admin authentication middleware
-export const adminAuthMiddleware = async (req, res, next) => {
-  try {
-    // First validate the session
-    await requireAuth(req, res, (err) => {
-      if (err) return next(err);
-      
-      // Check if user has admin role
-      if (!req.user || req.user.role !== 'admin') {
-        return res.status(403).json({ 
-          error: { message: 'Admin access required' } 
-        });
-      }
-      
-      next();
-    });
-  } catch (error) {
-    console.error('[AdminAuth] Error:', error);
-    res.status(401).json({ error: { message: 'Authentication failed' } });
-  }
-};
-
-// Compatibility aliases
+// Older name, used by several routers.
+export const authMiddleware = requireAuth;
 export const strictAuthMiddleware = requireAuth;
+
+// For the session-renewal endpoints: also accepts a session that expired
+// within the renewal grace period. A signed-out session has no row and is
+// rejected like any unknown token.
+export const requireAuthForRefresh = async (req, res, next) => {
+  if (await authenticate(req, res, { allowRecentlyExpired: true })) next();
+};
+
+/**
+ * The single administrator check. Works on its own (it authenticates the
+ * request) or after `requireAuth`. Administrator means `"user".role = 'admin'`
+ * as read from the database for this very request — there is no token claim,
+ * environment allowlist or second user table that grants it.
+ */
+export const requireAdmin = async (req, res, next) => {
+  if (!req[AUTHENTICATED] && !(await authenticate(req, res))) return;
+
+  if (req.user.role !== 'admin') {
+    logger.warn('Auth', `Admin access denied for user ${req.user.id}`);
+    return res.status(403).json({ error: { message: 'Admin access required', code: 'ADMIN_REQUIRED' } });
+  }
+
+  req.admin = { id: req.user.id, email: req.user.email, name: req.user.name, role: 'admin' };
+  req.adminId = req.user.id;
+  req.adminEmail = req.user.email;
+  req.adminRole = 'admin';
+  next();
+};
+
+export const adminAuthMiddleware = requireAdmin;

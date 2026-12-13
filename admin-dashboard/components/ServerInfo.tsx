@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react'
 import axios from 'axios'
 import Cookies from 'js-cookie'
+import { API_URL } from '../lib/api'
 
 interface ServerStats {
   server?: {
@@ -31,8 +32,6 @@ interface ServerStats {
 export default function ServerInfo() {
   const [stats, setStats] = useState<ServerStats | null>(null)
   const [loading, setLoading] = useState(true)
-
-  const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api'
 
   useEffect(() => {
     fetchServerInfo()

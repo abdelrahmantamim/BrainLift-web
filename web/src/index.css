@@ -1,8 +1,9 @@
 /* Import KaTeX styles for math rendering */
 @import 'katex/dist/katex.min.css';
 
-/* Playground fonts */
-@import url('https://fonts.googleapis.com/css2?family=Fredoka:wght@400;500;600;700&family=Nunito:wght@400;500;600;700;800&display=swap');
+/* The Playground fonts (Fredoka, Nunito) are linked from index.html, not
+   @imported here: the browser finds them sooner, and the request is made
+   with CORS so the service worker can keep them for offline use. */
 
 @tailwind base;
 @tailwind components;
@@ -21,7 +22,9 @@
     --secondary: 174 58% 55%;
     --secondary-foreground: 0 0% 100%;
     --muted: 30 30% 93%;
-    --muted-foreground: 0 0% 48%;
+    /* Secondary text: #666 gives 5.4:1 on cream and 5.7:1 on white (WCAG AA
+       needs 4.5:1 at body size). Keep in step with --pg-text-secondary. */
+    --muted-foreground: 0 0% 40%;
     --accent: 47 100% 62%;
     --accent-foreground: 210 29% 24%;
     --destructive: 0 84.2% 60.2%;
@@ -35,7 +38,7 @@
     --pg-cream: #FFF8F0;
     --pg-surface: #FFFFFF;
     --pg-text: #2D2D2D;
-    --pg-text-secondary: #7A7A7A;
+    --pg-text-secondary: #666666;
     --pg-coral: #FF6B6B;
     --pg-yellow: #FFD93D;
     --pg-teal: #4ECDC4;
@@ -50,7 +53,7 @@
     --bg2: 30 80% 94%;
     --surface: 0 0% 100%;
     --text: 0 0% 18%;
-    --text-muted: 0 0% 48%;
+    --text-muted: 0 0% 40%;
     --accent-1: 0 100% 71%;
     --accent-2: 174 58% 55%;
     --danger: 0 84.2% 60.2%;
@@ -63,9 +66,15 @@
     /* Shadows */
     --shadow-elev-1: 0 2px 12px rgba(0,0,0,0.08);
     --shadow-elev-2: 0 4px 20px rgba(0,0,0,0.1);
+
+    /* Tells the browser which palette to draw native controls with (select
+       popups, date pickers, checkboxes, scrollbars, autofill). The theme is a
+       class on <html>, not the system setting, so it has to be said here. */
+    color-scheme: light;
   }
 
   .dark {
+    color-scheme: dark;
     --background: 262 30% 8%;
     --foreground: 270 60% 97%;
     --card: 266 30% 14%;
@@ -96,7 +105,7 @@
     --pg-teal: #5FE0D8;
     --pg-lilac: #D4BEE8;
     --pg-navy: #D4CCE8;
-    --pg-indigo: #7C6FF6;
+    --pg-indigo: #8B80F8;
     --pg-border: #4A3F66;
     --pg-border-width: 3px;
 
@@ -126,6 +135,13 @@
   }
   h1, h2, h3, h4, h5, h6 {
     font-family: 'Fredoka', sans-serif;
+  }
+  /* The popup list of a native select is drawn by the system; give it the
+     surface colours so it is readable in dark mode on every platform. */
+  select option,
+  select optgroup {
+    background-color: var(--pg-surface);
+    color: var(--pg-text);
   }
 }
 
@@ -181,6 +197,7 @@
     transition: all 0.18s ease;
     text-decoration: none;
     white-space: nowrap;
+    max-width: 100%;
   }
   .pg-btn:hover { transform: translateY(-2px); }
   .pg-btn:active { transform: translateY(1px); }
@@ -188,7 +205,7 @@
   .pg-btn-coral:hover { box-shadow: 2px 6px 0px var(--pg-navy); }
   .pg-btn-teal { background: var(--pg-teal); color: #fff; box-shadow: 4px 4px 0px var(--pg-navy); }
   .pg-btn-teal:hover { box-shadow: 2px 6px 0px var(--pg-navy); }
-  .pg-btn-yellow { background: var(--pg-yellow); color: var(--pg-navy); box-shadow: 4px 4px 0px var(--pg-navy); }
+  .pg-btn-yellow { background: var(--pg-yellow); color: #1A2B4A; box-shadow: 4px 4px 0px var(--pg-navy); }
   .pg-btn-yellow:hover { box-shadow: 2px 6px 0px var(--pg-navy); }
   .pg-btn-outline { background: transparent; color: var(--pg-navy); box-shadow: none; }
   .pg-btn-outline:hover { background: var(--pg-cream); }
@@ -242,18 +259,39 @@
     color: var(--pg-coral);
   }
 
+  /* The shared text field (inputs, textareas). Fills its container by
+     default so forms are never cramped; narrow it with a width utility on the
+     element (utilities win over this layer) or by sizing its wrapper. */
   .input-auth {
+    display: block;
+    width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
     background: var(--pg-surface);
     border: 2px solid var(--pg-border);
     color: var(--pg-text);
     padding: 0.75rem 1rem;
     border-radius: var(--radius-md);
     font-family: 'Nunito', sans-serif;
-    font-size: 0.95rem;
-    transition: all 0.2s ease;
+    /* 16px: readable, and iOS zooms the page on focus for anything smaller. */
+    font-size: 1rem;
+    line-height: 1.5;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
+  }
+  textarea.input-auth {
+    min-height: 6.5rem;
+    resize: vertical;
   }
   .input-auth::placeholder {
     color: var(--pg-text-secondary);
+    opacity: 1;
+  }
+  .input-auth:disabled {
+    cursor: not-allowed;
+    opacity: 0.6;
+  }
+  .input-auth[aria-invalid='true'] {
+    border-color: #EF4444;
   }
   .input-auth:focus {
     outline: none;
@@ -422,6 +460,7 @@
 
   /* Search input - Playground */
   .search-input {
+    min-width: 0;
     background: var(--pg-surface);
     border: 2px solid var(--pg-border);
     color: var(--pg-text);
@@ -467,13 +506,13 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    padding: 4rem 2rem;
+    padding: 2.5rem 1.5rem;
     text-align: center;
   }
   .empty-state-icon {
-    width: 5rem;
-    height: 5rem;
-    margin-bottom: 1.5rem;
+    width: var(--icon-2xl);
+    height: var(--icon-2xl);
+    margin-bottom: 1rem;
     color: var(--pg-coral);
     opacity: 0.7;
   }
@@ -487,6 +526,87 @@
   .text-meta {
     font-size: 0.75rem;
     color: var(--pg-text-secondary);
+  }
+}
+
+/*
+ * Size caps for icons, avatars and illustrations.
+ *
+ * Use these instead of ad-hoc w-N/h-N pairs, so artwork has one scale and
+ * cannot outgrow the thing it decorates.
+ *
+ *   Icons (lucide, inline SVG) — a fixed square that never shrinks or grows
+ *   inside a flex row:
+ *     .icon-xs 14px   dense meta rows, badges
+ *     .icon-sm 16px   inside buttons and form fields, next to small text
+ *     .icon-md 20px   icon buttons, list rows, navigation   (the default)
+ *     .icon-lg 24px   section headings, card headers
+ *     .icon-xl 32px   feature tiles, stat cards
+ *     .icon-2xl 48px  empty states — the largest an ICON should ever be
+ *
+ *   Avatars — fixed square; add rounded-full / border yourself:
+ *     .avatar-sm 32px   .avatar-md 40px   .avatar-lg 64px
+ *
+ *   Illustrations (mascot, empty-state art, celebration images) — a CAP, not
+ *   a size: they shrink with their container and keep their aspect ratio:
+ *     .illustration-sm  up to  96px   inline with a heading, inside a card
+ *     .illustration-md  up to 160px   empty states, dialogs
+ *     .illustration-lg  up to 240px   full-page states (results, onboarding)
+ *
+ *   .media-contain — any other <img>/<svg>/<video>: never wider than its
+ *   container, never distorted.
+ *
+ * The same numbers are available as var(--icon-md), var(--illustration-md) …
+ * for inline styles and other CSS.
+ */
+:root {
+  --icon-xs: 0.875rem;
+  --icon-sm: 1rem;
+  --icon-md: 1.25rem;
+  --icon-lg: 1.5rem;
+  --icon-xl: 2rem;
+  --icon-2xl: 3rem;
+  --avatar-sm: 2rem;
+  --avatar-md: 2.5rem;
+  --avatar-lg: 4rem;
+  --illustration-sm: 6rem;
+  --illustration-md: 10rem;
+  --illustration-lg: 15rem;
+}
+
+@layer utilities {
+  .icon-xs, .icon-sm, .icon-md, .icon-lg, .icon-xl, .icon-2xl {
+    flex: none;
+    display: inline-block;
+  }
+  .icon-xs { width: var(--icon-xs); height: var(--icon-xs); }
+  .icon-sm { width: var(--icon-sm); height: var(--icon-sm); }
+  .icon-md { width: var(--icon-md); height: var(--icon-md); }
+  .icon-lg { width: var(--icon-lg); height: var(--icon-lg); }
+  .icon-xl { width: var(--icon-xl); height: var(--icon-xl); }
+  .icon-2xl { width: var(--icon-2xl); height: var(--icon-2xl); }
+
+  .avatar-sm, .avatar-md, .avatar-lg {
+    flex: none;
+  }
+  .avatar-sm { width: var(--avatar-sm); height: var(--avatar-sm); }
+  .avatar-md { width: var(--avatar-md); height: var(--avatar-md); }
+  .avatar-lg { width: var(--avatar-lg); height: var(--avatar-lg); }
+
+  .illustration-sm, .illustration-md, .illustration-lg {
+    display: block;
+    height: auto;
+    max-width: 100%;
+    object-fit: contain;
+  }
+  .illustration-sm { width: var(--illustration-sm); max-height: var(--illustration-sm); }
+  .illustration-md { width: var(--illustration-md); max-height: var(--illustration-md); }
+  .illustration-lg { width: var(--illustration-lg); max-height: var(--illustration-lg); }
+
+  .media-contain {
+    max-width: 100%;
+    height: auto;
+    object-fit: contain;
   }
 }
 

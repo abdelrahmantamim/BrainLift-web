@@ -10,6 +10,28 @@ const sharedOcrPool = require('./sharedOcrPool.cjs');
 const unifiedParserClient = require('./unifiedParserClient.cjs');
 const markitdownService = require('./markitdownService.cjs');
 
+/**
+ * The file was read but no text could be taken from it. Carries a message that
+ * is safe to show to the person who uploaded the file. Never substituted with
+ * made-up content: callers store the file as "failed" and report the reason.
+ */
+class TextExtractionError extends Error {
+  constructor(message, { fileName, cause } = {}) {
+    super(message, cause ? { cause } : undefined);
+    this.name = 'TextExtractionError';
+    this.code = 'FILE_TEXT_UNAVAILABLE';
+    this.status = 422;
+    this.fileName = fileName;
+  }
+}
+
+// Notices that earlier versions stored as if they were a file's text.
+const LEGACY_PLACEHOLDER_PATTERNS = [
+  /^\[PowerPoint Presentation: [\s\S]*text extraction is limited\.\s*$/,
+  /^Failed to process image: /,
+  /^File "[\s\S]*" is pending processing\./,
+];
+
 class FileProcessor {
   constructor() {
     this.chunkSize = 4000; // characters per chunk (increased for better context)
@@ -141,37 +163,13 @@ class FileProcessor {
       } else if (mimeType.includes('powerpoint') || mimeType.includes('presentation') || 
                  mimeType.includes('pptx') || 
                  (mimeType.includes('officedocument') && mimeType.includes('presentationml'))) {
-        // Use PPTX extraction service if available
-        try {
-          const pptxService = require('./pptxExtractionService.cjs');
-          const health = await pptxService.healthCheck();
-          
-          if (health && health.status === 'healthy') {
-            console.log('[FileProcessor] Using PPTX extraction service for:', fileName);
-            const extractedData = await pptxService.extractPPTX(buffer);
-            
-            // Convert to chunks format
-            const serviceChunks = pptxService.formatForChunks(extractedData);
-            
-            return {
-              chunks: serviceChunks,
-              totalChunks: serviceChunks.length,
-              totalCharacters: extractedData.extracted_text.length,
-              metadata: {
-                presentationTitle: extractedData.metadata.presentation_title,
-                totalSlides: extractedData.metadata.total_slides,
-                author: extractedData.metadata.author
-              }
-            };
-          } else {
-            console.log('[FileProcessor] PPTX service not available, using fallback');
-            text = `[PowerPoint Presentation: ${fileName}]\n\nPowerPoint file processing service is temporarily unavailable. The file has been uploaded successfully but text extraction is limited.`;
-          }
-        } catch (error) {
-          console.error('[FileProcessor] PPTX extraction failed:', error);
-          // Fallback to placeholder text
-          text = `[PowerPoint Presentation: ${fileName}]\n\nPowerPoint file processing encountered an error: ${error.message}. The file has been uploaded successfully but text extraction is limited.`;
-        }
+        // Presentations are read by MarkItDown or the parser service (see
+        // processFileIntelligent). Reaching this point means neither produced
+        // text, and there is no local reader for the format.
+        throw new TextExtractionError(
+          'Text could not be extracted from this presentation. The document conversion service did not return any text for it.',
+          { fileName }
+        );
       } else if (mimeType.includes('text') || mimeType.includes('plain')) {
         text = buffer.toString('utf-8');
       } else if (mimeType.includes('image')) {
@@ -207,9 +205,123 @@ class FileProcessor {
         totalCharacters: text.length
       };
     } catch (error) {
-      console.error('File processing error:', error);
+      console.error('File processing error:', error.message);
       throw error;
     }
+  }
+
+  /** True for the notices older versions saved in place of a file's text. */
+  isPlaceholderText(text) {
+    if (typeof text !== 'string') return false;
+    const trimmed = text.trim();
+    return LEGACY_PLACEHOLDER_PATTERNS.some((pattern) => pattern.test(trimmed));
+  }
+
+  /**
+   * The readable text one chunk contributes. An image chunk's content is a JSON
+   * document (picture data plus what OCR read); only the OCR text counts.
+   */
+  chunkText(chunk) {
+    if (!chunk || typeof chunk.content !== 'string') return '';
+    const type = chunk.metadata && chunk.metadata.type;
+    if (type === 'error') return '';
+    if (type === 'image') {
+      try {
+        const data = JSON.parse(chunk.content);
+        const text = (data.ocrData && data.ocrData.text) || data.rawText ||
+          (data.advancedAnalysis && data.advancedAnalysis.ocrResult && data.advancedAnalysis.ocrResult.text) || '';
+        return typeof text === 'string' ? text.trim() : '';
+      } catch (error) {
+        return '';
+      }
+    }
+    if (this.isPlaceholderText(chunk.content)) return '';
+    return chunk.content.trim();
+  }
+
+  /** Number of readable characters in a set of chunks. Zero means "no usable text". */
+  usableTextLength(chunks) {
+    return (chunks || []).reduce((total, chunk) => total + this.chunkText(chunk).length, 0);
+  }
+
+  /**
+   * Keep only chunks that are really the file's content, in a form the database
+   * accepts: no error or placeholder chunks, no empty ones, no NUL characters.
+   */
+  sanitizeChunks(chunks) {
+    const kept = [];
+    for (const chunk of chunks || []) {
+      if (!chunk) continue;
+      const metadata = chunk.metadata && typeof chunk.metadata === 'object' ? chunk.metadata : {};
+      if (metadata.type === 'error') continue;
+      let content = typeof chunk.content === 'string' ? chunk.content : JSON.stringify(chunk.content ?? '');
+      content = content.replace(/\u0000/g, '');
+      if (!content.trim()) continue;
+      if (metadata.type !== 'image' && this.isPlaceholderText(content)) continue;
+      kept.push({ ...chunk, content, metadata });
+    }
+    return kept;
+  }
+
+  /** What to tell the uploader when a file yields no text. */
+  noTextMessage(mimeType) {
+    const type = String(mimeType || '');
+    if (type.startsWith('image/')) return 'No readable text was found in this image.';
+    if (type.includes('pdf')) {
+      return 'No text could be extracted from this PDF. It may be a scan or contain only images.';
+    }
+    return 'No text could be extracted from this file.';
+  }
+
+  /**
+   * Extract a file's text for storing. Never throws for a file that cannot be
+   * read and never invents content:
+   *
+   *   { ok: true,  chunks, textLength }           text was extracted
+   *   { ok: false, chunks, textLength: 0, error } nothing readable; `error` is a
+   *                                               message for the uploader
+   *
+   * `chunks` only ever holds real content. For an image without readable text
+   * that is still the picture itself, which chat can look at.
+   */
+  async extractForStorage(buffer, mimeType, fileName, requester = 'upload') {
+    let result;
+    try {
+      result = await this.processFileIntelligent(buffer, mimeType, fileName, requester, false);
+    } catch (error) {
+      const message = error instanceof TextExtractionError
+        ? error.message
+        : this.describeExtractionFailure(error, mimeType);
+      console.warn(`[FileProcessor] No text extracted from ${fileName}: ${error.message}`);
+      return { ok: false, chunks: [], textLength: 0, error: message };
+    }
+
+    const chunks = this.sanitizeChunks(result && result.chunks);
+    const textLength = this.usableTextLength(chunks);
+    if (textLength === 0) {
+      return { ok: false, chunks, textLength: 0, error: this.noTextMessage(mimeType) };
+    }
+    return { ok: true, chunks, textLength };
+  }
+
+  describeExtractionFailure(error, mimeType) {
+    const message = String((error && error.message) || '');
+    if (message.includes('Failed to parse PDF')) {
+      return 'This PDF could not be read. It may be damaged or password-protected.';
+    }
+    if (message.includes('Failed to parse Word')) {
+      return 'This Word document could not be read. Older .doc files need to be saved as .docx or PDF first.';
+    }
+    if (message.includes('Unsupported file type')) {
+      return 'Text extraction is not available for this type of file.';
+    }
+    if (message.includes('exceeds maximum size')) {
+      return 'This image is too large to be read.';
+    }
+    if (String(mimeType || '').startsWith('image/')) {
+      return 'This image could not be read.';
+    }
+    return 'Text could not be extracted from this file.';
   }
 
   async processPDF(buffer) {
@@ -470,7 +582,9 @@ class FileProcessor {
       
       // Individual word matches
       queryWords.forEach(word => {
-        const matches = (contentLower.match(new RegExp(word, 'g')) || []).length;
+        // Counted as plain text: a question may contain characters that mean
+        // something in a regular expression ("c++", "(a", "[x").
+        const matches = word ? contentLower.split(word).length - 1 : 0;
         score += matches * 2;
       });
       
@@ -587,6 +701,10 @@ class FileProcessor {
 
   // Enhanced file processing that automatically chooses the best approach
   async processFileIntelligent(buffer, mimeType, fileName, requester = 'upload', needsVisual = false, languageHint = null) {
+    // Real but very short text from a conversion service. The built-in parsers
+    // get a chance to do better; if they cannot, this is still the file's text.
+    let partial = null;
+
     try {
       console.log(`[FileProcessor] Starting intelligent processing for ${fileName} (requester: ${requester})`);
       
@@ -631,13 +749,20 @@ class FileProcessor {
         
         const processingTime = Date.now() - startTime;
         console.log(`[FileProcessor] Smart image processing completed in ${processingTime}ms (${routingResult.type})`);
-        
-        return {
-          ...routingResult.result,
-          processingTime,
-          routingType: routingResult.type,
-          routingConfidence: routingResult.confidence
-        };
+
+        // The router answers a failure with a stand-in result whose only chunk is
+        // the error message. That is not the image's content, so it is dropped
+        // and the image is read directly below instead.
+        if (routingResult.type !== 'fallback') {
+          return {
+            ...routingResult.result,
+            processingTime,
+            routingType: routingResult.type,
+            routingConfidence: routingResult.confidence
+          };
+        }
+        console.warn(`[FileProcessor] Image routing failed for ${fileName}: ${routingResult.error || 'unknown error'}`);
+        return await this.processFile(buffer, mimeType, fileName);
       }
       
       // For non-images, try MarkItDown first if supported
@@ -648,6 +773,9 @@ class FileProcessor {
             const processingTime = Date.now() - startTime;
             console.log(`[FileProcessor] MarkItDown completed in ${processingTime}ms`);
             return markdownResult;
+          }
+          if (markdownResult && this.usableTextLength(markdownResult.chunks) > 0) {
+            partial = markdownResult;
           }
         } catch (markitdownError) {
           console.log(`[FileProcessor] MarkItDown failed: ${markitdownError.message}, trying unified parser`);
@@ -664,14 +792,23 @@ class FileProcessor {
         return unifiedResult;
       } else if (unifiedResult) {
         console.log(`[FileProcessor] Unified parser returned minimal content (${unifiedResult.totalCharacters} chars), falling back to direct processing`);
+        if (!partial && this.usableTextLength(unifiedResult.chunks) > 0) {
+          partial = unifiedResult;
+        }
       }
-      
-      // For non-images, use existing processing
-      return await this.processFile(buffer, mimeType, fileName);
     } catch (error) {
-      console.error(`[FileProcessor] Intelligent processing failed for ${fileName}:`, error);
-      // Fallback to basic processing
-      return await this.processFile(buffer, mimeType, fileName);
+      if (mimeType.startsWith('image/')) throw error;
+      console.error(`[FileProcessor] Intelligent processing failed for ${fileName}:`, error.message);
+    }
+
+    // Neither service produced enough: read the file with the built-in parsers.
+    try {
+      const direct = await this.processFile(buffer, mimeType, fileName);
+      if (partial && this.usableTextLength(direct.chunks) === 0) return partial;
+      return direct;
+    } catch (error) {
+      if (partial) return partial;
+      throw error;
     }
   }
 
@@ -694,3 +831,4 @@ class FileProcessor {
 }
 
 module.exports = new FileProcessor();
+module.exports.TextExtractionError = TextExtractionError;

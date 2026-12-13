@@ -277,4 +277,61 @@ describe('FileItem', () => {
     const fileItem = screen.getByText('test-document.pdf').closest('.group');
     expect(fileItem).toHaveClass('opacity-60');
   });
+
+  it.each(['grid', 'list'] as const)('says the text could not be read when processing failed (%s view)', (viewMode) => {
+    const unreadable = { ...mockFile, status: 'failed' as const, error: 'This PDF contains only scanned images' };
+    render(<FileItem {...defaultProps} file={unreadable} viewMode={viewMode} />);
+
+    const notice = screen.getByTestId('file-processing-failed');
+    expect(notice).toHaveTextContent("Couldn't read text from this file");
+    // The server's own reason is available too: as text in the card, as a tooltip in the row.
+    if (viewMode === 'grid') expect(screen.getByText('This PDF contains only scanned images')).toBeInTheDocument();
+    else expect(notice).toHaveAttribute('title', 'This PDF contains only scanned images');
+    expect(screen.getByTestId('file-item')).toHaveAttribute('data-status', 'failed');
+  });
+
+  it('does not repeat the sentence when it is also the reason', () => {
+    const unreadable = { ...mockFile, status: 'failed' as const, error: "Couldn't read text from this file" };
+    render(<FileItem {...defaultProps} file={unreadable} />);
+    expect(screen.getAllByText("Couldn't read text from this file")).toHaveLength(1);
+  });
+
+  it('shows no such notice for a file that was read', () => {
+    render(<FileItem {...defaultProps} />);
+    expect(screen.queryByTestId('file-processing-failed')).not.toBeInTheDocument();
+    expect(screen.getByTestId('file-item')).toHaveAttribute('data-file-id', '1');
+  });
+
+  it('cannot generate from a file whose text could not be read', async () => {
+    const user = userEvent.setup();
+    const unreadable = { ...mockFile, status: 'failed' as const };
+    render(<FileItem {...defaultProps} file={unreadable} onGenerateQuiz={vi.fn()} onGenerateFlashcards={vi.fn()} />);
+    await user.click(screen.getByTestId('file-menu-button'));
+    expect(screen.queryByText('Generate Quiz')).not.toBeInTheDocument();
+    expect(screen.queryByText('Generate Flashcards')).not.toBeInTheDocument();
+    expect(screen.getByText('Download')).toBeInTheDocument();
+  });
+
+  it('disables Delete and says why when a reason is given', async () => {
+    const user = userEvent.setup();
+    render(<FileItem {...defaultProps} deleteDisabledReason="Connect to the internet to delete files." />);
+    await user.click(screen.getByTestId('file-menu-button'));
+
+    const deleteButton = screen.getByTestId('file-delete');
+    expect(deleteButton).toBeDisabled();
+    expect(screen.getByTestId('file-delete-disabled-reason')).toHaveTextContent('Connect to the internet to delete files.');
+    fireEvent.click(deleteButton);
+    expect(mockOnDelete).not.toHaveBeenCalled();
+    // Everything else in the menu still works.
+    await user.click(screen.getByTestId('file-download'));
+    expect(mockOnDownload).toHaveBeenCalledWith(mockFile);
+  });
+
+  it('Delete is enabled without a reason', async () => {
+    const user = userEvent.setup();
+    render(<FileItem {...defaultProps} />);
+    await user.click(screen.getByTestId('file-menu-button'));
+    expect(screen.getByTestId('file-delete')).toBeEnabled();
+    expect(screen.queryByTestId('file-delete-disabled-reason')).not.toBeInTheDocument();
+  });
 });

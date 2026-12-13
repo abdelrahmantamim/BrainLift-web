@@ -1,6 +1,67 @@
-import { getSupabase } from '../config/services.config.js';
+import { getDb } from '../config/services.config.js';
+import { withTransaction } from '../db/index.js';
 import logger from '../utils/serverLogger.js';
 import { clearDashboardCache } from '../middleware/cache.middleware.js';
+import { StudyError, isUuid } from '../utils/studyErrors.js';
+
+/**
+ * Fixed XP amounts. Clients never choose an amount: every award is looked up
+ * here (or computed by the server from a recorded quiz / flashcard session).
+ */
+export const XP_AWARDS = Object.freeze({
+  perfect_quiz: 100,
+  daily_login: 10,
+  daily_quests: 50,
+  signup_bonus: 10,
+  streak_bonus_7: 50,
+  streak_bonus_30: 150,
+  streak_bonus_100: 500,
+  file_study: 5,
+});
+
+/** Activities the server records itself when they happen; a client report of one adds nothing. */
+export const SERVER_RECORDED_ACTIVITIES = Object.freeze(['quiz', 'flashcard', 'chat', 'file_upload']);
+/** Activities only the client can observe. */
+export const CLIENT_REPORTED_ACTIVITIES = Object.freeze(['file_study']);
+
+const MAX_CLIENT_SESSION_MINUTES = 240;
+
+async function awardXpOnceWithin(client, { userId, amount, reason, sourceType, sourceId, metadata = {} }) {
+  if (sourceId === undefined || sourceId === null || sourceId === '') {
+    throw new Error('awardXpOnce needs a sourceId: it is what makes the award happen once');
+  }
+  // award_xp() grants a reward once per (user, source type, source id).
+  // Holding the profile row first makes "did this call add XP?" exact.
+  const before = await client.query('SELECT total_xp FROM profiles WHERE id = $1 FOR UPDATE', [userId]);
+  if (!before.rows[0]) return { awarded: false, amount: 0, totalXP: 0, level: 1, levelName: null, levelChanged: false };
+  const previousTotal = before.rows[0].total_xp || 0;
+  const { rows } = await client.query(
+    `SELECT * FROM award_xp(p_user_id => $1, p_amount => $2, p_reason => $3,
+                            p_source_type => $4, p_source_id => $5, p_metadata => $6)`,
+    [userId, amount, reason, sourceType, String(sourceId), JSON.stringify(metadata || {})],
+  );
+  const row = rows[0] || {};
+  const totalXP = row.new_total_xp ?? previousTotal;
+  const awarded = totalXP > previousTotal;
+  return {
+    awarded,
+    amount: awarded ? totalXP - previousTotal : 0,
+    totalXP,
+    level: row.new_level ?? 1,
+    levelName: row.new_level_name ?? null,
+    levelChanged: Boolean(row.level_changed),
+  };
+}
+
+/**
+ * Award XP at most once per `(userId, sourceType, sourceId)`.
+ * Pass the `client` of an open transaction to make the award part of it.
+ * @returns {Promise<{ awarded: boolean, amount: number, totalXP: number, level: number, levelName: string|null, levelChanged: boolean }>}
+ */
+export async function awardXpOnce(award, client = null) {
+  if (client) return awardXpOnceWithin(client, award);
+  return withTransaction((transaction) => awardXpOnceWithin(transaction, award));
+}
 
 /**
  * Activity Tracking Service
@@ -24,7 +85,7 @@ class ActivityTrackingService {
    * @returns {Promise<Object>} Session data
    */
   async trackActivity(userId, activityData) {
-    const supabase = getSupabase();
+    const db = getDb();
     const {
       sessionType,
       contentId,
@@ -44,7 +105,7 @@ class ActivityTrackingService {
         : null;
       
       // Insert study session record
-      const { data: session, error: sessionError } = await supabase
+      const { data: session, error: sessionError } = await db
         .from('user_study_sessions')
         .insert({
           user_id: userId,
@@ -79,7 +140,7 @@ class ActivityTrackingService {
       const activityDescription = this.getActivityDescription(sessionType, score, questionsAnswered, durationMinutes);
       const pointsEarned = this.calculatePointsEarned(sessionType, score, questionsAnswered, durationMinutes);
       
-      await supabase
+      await db
         .from('user_recent_activities')
         .insert({
           user_id: userId,
@@ -99,16 +160,16 @@ class ActivityTrackingService {
         });
       
       // Update daily goals progress
-      await this.updateDailyGoalsProgress(supabase, userId, sessionType, questionsAnswered, durationMinutes);
+      await this.updateDailyGoalsProgress(db, userId, sessionType, questionsAnswered, durationMinutes);
       
       // Update daily stats using the database function
-      await supabase.rpc('update_user_daily_stats', { p_user_id: userId });
+      await db.rpc('update_user_daily_stats', { p_user_id: userId });
       
       // Check for achievements
-      await this.checkAndUnlockAchievements(supabase, userId, sessionType, score, questionsAnswered);
+      await this.checkAndUnlockAchievements(db, userId, sessionType, score, questionsAnswered);
 
       // Award XP based on activity
-      await this.awardActivityXP(supabase, userId, sessionType, pointsEarned, score, session.id);
+      await this.awardActivityXP(db, userId, sessionType, pointsEarned, score, session.id);
 
       logger.info('ActivityTracking', `Successfully tracked ${sessionType} activity for user ${userId}`);
       
@@ -139,12 +200,12 @@ class ActivityTrackingService {
   /**
    * Update daily goals progress based on activity
    */
-  async updateDailyGoalsProgress(supabase, userId, sessionType, questionsAnswered, duration) {
+  async updateDailyGoalsProgress(db, userId, sessionType, questionsAnswered, duration) {
     const today = new Date().toISOString().split('T')[0];
     
     try {
       // Get or create today's goals
-      const { data: goals, error } = await supabase
+      const { data: goals, error } = await db
         .from('user_daily_goals')
         .select('*')
         .eq('user_id', userId)
@@ -158,7 +219,7 @@ class ActivityTrackingService {
       
       // Create default goals if none exist - simplified to just 3 goals
       if (!goals) {
-        await supabase
+        await db
           .from('user_daily_goals')
           .insert({
             user_id: userId,
@@ -208,7 +269,7 @@ class ActivityTrackingService {
       
       updates.updated_at = new Date().toISOString();
       
-      await supabase
+      await db
         .from('user_daily_goals')
         .update(updates)
         .eq('user_id', userId)
@@ -222,12 +283,12 @@ class ActivityTrackingService {
   /**
    * Check and unlock achievements based on activity
    */
-  async checkAndUnlockAchievements(supabase, userId, sessionType, score, questionsAnswered) {
+  async checkAndUnlockAchievements(db, userId, sessionType, score, questionsAnswered) {
     try {
       const achievements = [];
       
       // First-time achievements
-      const { data: existingAchievements } = await supabase
+      const { data: existingAchievements } = await db
         .from('user_achievements')
         .select('achievement_key')
         .eq('user_id', userId);
@@ -271,7 +332,7 @@ class ActivityTrackingService {
       }
       
       // Study streak achievements (check separately)
-      await this.checkStreakAchievements(supabase, userId, achievementKeys);
+      await this.checkStreakAchievements(db, userId, achievementKeys);
       
       // Insert new achievements
       if (achievements.length > 0) {
@@ -280,13 +341,13 @@ class ActivityTrackingService {
           ...achievement
         }));
         
-        await supabase
+        await db
           .from('user_achievements')
           .insert(achievementRecords);
         
         // Add achievement notifications to recent activities
         for (const achievement of achievements) {
-          await supabase
+          await db
             .from('user_recent_activities')
             .insert({
               user_id: userId,
@@ -310,10 +371,10 @@ class ActivityTrackingService {
   /**
    * Check streak-based achievements
    */
-  async checkStreakAchievements(supabase, userId, achievementKeys) {
+  async checkStreakAchievements(db, userId, achievementKeys) {
     try {
       // Get current streak using the database function
-      const { data: streakData } = await supabase.rpc('calculate_user_streak', { p_user_id: userId });
+      const { data: streakData } = await db.rpc('calculate_user_streak', { p_user_id: userId });
       const currentStreak = streakData || 0;
       
       const streakAchievements = [
@@ -336,13 +397,13 @@ class ActivityTrackingService {
         }));
       
       if (newStreakAchievements.length > 0) {
-        await supabase
+        await db
           .from('user_achievements')
           .insert(newStreakAchievements);
           
         // Add to recent activities
         for (const achievement of newStreakAchievements) {
-          await supabase
+          await db
             .from('user_recent_activities')
             .insert({
               user_id: userId,
@@ -456,7 +517,7 @@ class ActivityTrackingService {
   /**
    * Award XP for an activity using the database function
    */
-  async awardActivityXP(supabase, userId, sessionType, pointsEarned, score, sessionId) {
+  async awardActivityXP(db, userId, sessionType, pointsEarned, score, sessionId) {
     try {
       const xpSourceMap = {
         quiz: 'quiz',
@@ -471,7 +532,7 @@ class ActivityTrackingService {
       const reason = this.getXPReason(sessionType, score);
 
       // Award base XP
-      await supabase.rpc('award_xp', {
+      await db.rpc('award_xp', {
         p_user_id: userId,
         p_amount: xpAmount,
         p_reason: reason,
@@ -482,7 +543,7 @@ class ActivityTrackingService {
 
       // Award perfect quiz bonus
       if (sessionType === 'quiz' && score === 100) {
-        await supabase.rpc('award_xp', {
+        await db.rpc('award_xp', {
           p_user_id: userId,
           p_amount: 100,
           p_reason: 'Perfect quiz score bonus!',
@@ -517,23 +578,122 @@ class ActivityTrackingService {
   }
 
   /**
+   * Record an activity reported by a client (`POST /api/stats/track-activity`).
+   *
+   * Only activities the server cannot observe are recorded, once per
+   * `activityId`, for content the user owns, with a fixed XP amount. Quizzes,
+   * flashcard sessions, chats and uploads are recorded by their own endpoints,
+   * so a report of one of those is acknowledged without writing anything.
+   *
+   * @returns {Promise<{ recorded: boolean, duplicate: boolean, session: { id: string|null, duration_minutes: number, pointsEarned: number } }>}
+   */
+  async trackClientActivity(userId, { sessionType, activityId, contentId, startTime, endTime } = {}) {
+    if (SERVER_RECORDED_ACTIVITIES.includes(sessionType)) {
+      return { recorded: false, duplicate: false, session: { id: null, duration_minutes: 0, pointsEarned: 0 } };
+    }
+    if (!CLIENT_REPORTED_ACTIVITIES.includes(sessionType)) {
+      throw new StudyError(400, 'INVALID_ACTIVITY_TYPE', 'This activity type cannot be reported');
+    }
+    if (typeof activityId !== 'string' || !activityId.trim() || activityId.length > 120) {
+      throw new StudyError(400, 'ACTIVITY_ID_REQUIRED', 'activityId is required (a unique id for this activity, at most 120 characters)');
+    }
+    const start = startTime ? new Date(startTime) : new Date();
+    const end = endTime ? new Date(endTime) : start;
+    if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()) || end < start) {
+      throw new StudyError(400, 'INVALID_ACTIVITY', 'startTime / endTime are not valid');
+    }
+    const durationMinutes = Math.min(Math.round((end - start) / 1000 / 60), MAX_CLIENT_SESSION_MINUTES);
+
+    const outcome = await withTransaction(async (client) => {
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`${userId}:activity:${activityId}`]);
+      const replay = await client.query(
+        `SELECT id, duration_minutes FROM user_study_sessions
+          WHERE user_id = $1 AND session_type = $2 AND metadata->>'activityId' = $3
+          LIMIT 1`,
+        [userId, sessionType, activityId],
+      );
+      if (replay.rows[0]) {
+        return { recorded: true, duplicate: true, session: { id: replay.rows[0].id, duration_minutes: replay.rows[0].duration_minutes || 0, pointsEarned: 0 } };
+      }
+
+      const file = isUuid(contentId)
+        ? await client.query('SELECT id, name FROM files WHERE id = $1 AND user_id = $2', [contentId, userId])
+        : { rows: [] };
+      if (!file.rows[0]) throw new StudyError(404, 'FILE_NOT_FOUND', 'File not found');
+      const title = file.rows[0].name || 'File Study Session';
+
+      const session = await client.query(
+        `INSERT INTO user_study_sessions (user_id, session_type, content_id, content_title, start_time, end_time, duration_minutes, metadata)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)
+         RETURNING id`,
+        [userId, sessionType, contentId, title, start.toISOString(), end.toISOString(), durationMinutes, JSON.stringify({ activityId, fileId: contentId })],
+      );
+      const sessionId = session.rows[0].id;
+
+      const day = end.toISOString().slice(0, 10);
+      // Daily goals before XP: the same lock order as quiz and flashcard completions.
+      if (durationMinutes > 0) {
+        await client.query(
+          `INSERT INTO user_daily_goals (user_id, goal_date, quiz_goal, flashcard_goal, chat_goal, file_goal, study_time_goal, study_time_minutes)
+           VALUES ($1, $2::date, 1, 1, 1, 0, 0, $3)
+           ON CONFLICT (user_id, goal_date) DO UPDATE SET
+             study_time_minutes = COALESCE(user_daily_goals.study_time_minutes, 0) + $3,
+             updated_at = now()`,
+          [userId, day, durationMinutes],
+        );
+      }
+
+      // One award per file per day, however many sessions are reported.
+      const award = await awardXpOnce({
+        userId,
+        amount: XP_AWARDS.file_study,
+        reason: this.getXPReason(sessionType),
+        sourceType: sessionType,
+        sourceId: `${contentId}:${day}`,
+        metadata: { sessionType, activityId, sessionId },
+      }, client);
+      const pointsEarned = award.awarded ? XP_AWARDS.file_study : 0;
+
+      await client.query(
+        `INSERT INTO user_recent_activities (user_id, activity_type, title, description, icon, points_earned, metadata)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+        [
+          userId,
+          this.getActivityType(sessionType),
+          title,
+          this.getActivityDescription(sessionType, null, null, durationMinutes),
+          this.getActivityIcon(sessionType),
+          pointsEarned,
+          JSON.stringify({ activityId, fileId: contentId, duration: durationMinutes, sessionId }),
+        ],
+      );
+      return { recorded: true, duplicate: false, session: { id: sessionId, duration_minutes: durationMinutes, pointsEarned } };
+    });
+
+    if (!outcome.duplicate) {
+      await clearDashboardCache(userId).catch((error) => logger.error('ActivityTracking', 'Failed to clear cache:', error));
+    }
+    return outcome;
+  }
+
+  /**
    * Get user's dashboard statistics
    * @param {string} userId - User ID
    * @returns {Promise<Object>} Dashboard statistics
    */
   async getDashboardStats(userId) {
-    const supabase = getSupabase();
+    const db = getDb();
     
     try {
       // Get user profile including XP data
-      const { data: profile } = await supabase
+      const { data: profile } = await db
         .from('profiles')
         .select('id, email, full_name, avatar_url, student_type, total_xp, current_level, level_name, study_streak')
         .eq('id', userId)
         .single();
       
       // Get current stats from daily stats table (latest entry)
-      let { data: latestStats } = await supabase
+      let { data: latestStats } = await db
         .from('user_stats_daily')
         .select('*')
         .eq('user_id', userId)
@@ -546,19 +706,19 @@ class ActivityTrackingService {
         logger.info('ActivityTracking', 'No stats in user_stats_daily, calculating from existing data');
         
         // Get quiz count - number of quizzes created by the user
-        const { count: quizCount } = await supabase
+        const { count: quizCount } = await db
           .from('quizzes')
           .select('*', { count: 'exact', head: true })
           .eq('user_id', userId);
         
         // Get study sessions count
-        const { count: sessionCount } = await supabase
+        const { count: sessionCount } = await db
           .from('study_sessions')
           .select('*', { count: 'exact', head: true })
           .eq('user_id', userId);
         
         // Get total study hours from chat conversations
-        const { data: conversations } = await supabase
+        const { data: conversations } = await db
           .from('chat_conversations')
           .select('created_at')
           .eq('user_id', userId)
@@ -582,7 +742,7 @@ class ActivityTrackingService {
         // Calculate streak
         let streakData = 0;
         try {
-          const { data } = await supabase.rpc('calculate_user_streak', { p_user_id: userId });
+          const { data } = await db.rpc('calculate_user_streak', { p_user_id: userId });
           streakData = data || 0;
         } catch (error) {
           logger.warn('ActivityTracking', 'Failed to calculate streak:', error);
@@ -606,7 +766,7 @@ class ActivityTrackingService {
       
       // Get today's daily goals
       const today = new Date().toISOString().split('T')[0];
-      const { data: dailyGoal } = await supabase
+      const { data: dailyGoal } = await db
         .from('user_daily_goals')
         .select('*')
         .eq('user_id', userId)
@@ -614,7 +774,7 @@ class ActivityTrackingService {
         .single();
       
       // Get recent activities (last 10)
-      const { data: recentActivities } = await supabase
+      const { data: recentActivities } = await db
         .from('user_recent_activities')
         .select('*')
         .eq('user_id', userId)
@@ -622,7 +782,7 @@ class ActivityTrackingService {
         .limit(10);
       
       // Get recent achievements (last 5)
-      const { data: achievements } = await supabase
+      const { data: achievements } = await db
         .from('user_achievements')
         .select('id, achievement_type, achievement_name, achievement_description, icon, points_awarded, unlocked_at, metadata')
         .eq('user_id', userId)

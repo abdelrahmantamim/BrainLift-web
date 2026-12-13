@@ -18,12 +18,12 @@ function tableChain(table) {
   return chain;
 }
 
-const supabaseMock = {
+const dbMock = {
   from: vi.fn((t) => tableChain(t)),
   rpc: (...a) => rpcSpy(...a),
 };
 
-vi.mock('../config/services.config.js', () => ({ getSupabase: () => supabaseMock }));
+vi.mock('../config/services.config.js', () => ({ getDb: () => dbMock }));
 
 const { checkSubscriptionLimit } = await import('../middleware/subscriptionLimits.middleware.js');
 

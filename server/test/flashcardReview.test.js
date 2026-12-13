@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import express from 'express';
 import request from 'supertest';
 
-// --- Controllable Supabase mock -----------------------------------------
+// --- Controllable database mock -----------------------------------------
 // Follows the mock style of test/idor.test.js: `tableResults` drives what a
 // given table query resolves to, and `updateCalls` records the payloads
 // passed to `.update()` so we can assert the SM-2 fields actually land on
@@ -23,10 +23,10 @@ function chainFor(table) {
   return chain;
 }
 
-const supabaseMock = { from: vi.fn((t) => chainFor(t)) };
+const dbMock = { from: vi.fn((t) => chainFor(t)) };
 
 vi.mock('../config/services.config.js', () => ({
-  getSupabase: () => supabaseMock,
+  getDb: () => dbMock,
   getOpenAI: () => ({}),
   getGenAI: () => ({}),
 }));
@@ -37,6 +37,9 @@ vi.mock('../middleware/auth.middleware.js', () => ({
   requireAuth: (req, _res, next) => { req.userId = 'owner-1'; next(); },
   requireAuthForRefresh: (req, _res, next) => next(),
 }));
+
+// The routes ask the database once whether flashcards.position exists.
+vi.mock('../db/index.js', async () => (await import('./helpers/fakeSql.js')).dbModule);
 
 // The handler also lazily imports stats.routes.js to track activity; stub it
 // so the request doesn't try to hit real activity tracking.

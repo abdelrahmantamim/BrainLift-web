@@ -2,7 +2,7 @@
 // Platform is derived server-side from the request Origin header against an
 // allowlist; the client never supplies it.
 
-import pool from './pgPool.js';
+import { query } from '../db/index.js';
 import logger from './serverLogger.js';
 
 const DEFAULT_WEB_ORIGINS = [
@@ -37,7 +37,7 @@ export async function tagSessionPlatform(token, platform) {
   // paywall to the per-request Origin fallback alone.
   if (platform !== 'web') return;
   try {
-    await pool.query(
+    await query(
       'UPDATE session SET platform = $1 WHERE token = $2',
       [platform, token]
     );

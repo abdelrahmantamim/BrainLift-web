@@ -1,17 +1,30 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Camera, Lock, User, Mail, Calendar, Shield, Eye, EyeOff, Image, Trash2, LogOut, ChevronDown, Award, TrendingUp, Trophy } from 'lucide-react';
+import { Camera, Lock, User, Mail, Calendar, Shield, Eye, EyeOff, Image, Trash2, LogOut, Award, TrendingUp, Trophy } from 'lucide-react';
 import { useAuthStore } from '@/store/authStore';
 import { authService } from '@/services/auth.service';
 import toast from 'react-hot-toast';
-import { useNavigate } from 'react-router-dom';
 import { Modal } from '@/components/common/Modal';
 import { XPBar } from '@/components/ui/XPBar';
+import { Select } from '@/components/ui/Select';
 import { useDashboardStore } from '@/store/dashboardStore';
 import { xpService, type Achievement } from '@/services/xp.service';
-import { getAccentColor } from '@/styles/playground-theme';
+import { accentAt } from '@/components/dashboard/accents';
+import { cn } from '@/lib/utils';
+
+const STUDENT_TYPE_OPTIONS = [
+  { value: 'elementary', label: 'Elementary' },
+  { value: 'middle_school', label: 'Middle School' },
+  { value: 'high_school', label: 'High School' },
+  { value: 'college', label: 'College' },
+  { value: 'adult', label: 'Adult Learner' },
+];
+
+/** The study level, under whichever name the session payload used. */
+function studentTypeOf(user: { studentType?: string | null; student_type?: string | null } | null | undefined): string {
+  return user?.studentType || user?.student_type || 'high_school';
+}
 
 export const ProfilePage: React.FC = () => {
-  const navigate = useNavigate();
   const { user, updateProfile, logout } = useAuthStore();
   const { dashboardData, fetchDashboardData } = useDashboardStore();
   const [isEditing, setIsEditing] = useState(false);
@@ -31,7 +44,7 @@ export const ProfilePage: React.FC = () => {
   const [profileForm, setProfileForm] = useState({
     name: user?.name || '',
     username: user?.username || '',
-    studentType: user?.student_type || 'high_school',
+    studentType: studentTypeOf(user),
   });
 
   // Password form state
@@ -182,9 +195,9 @@ export const ProfilePage: React.FC = () => {
           const updated = { ...currentUser, chat_background: base64, chat_background_url: base64 };
           localStorage.setItem('user_data', JSON.stringify(updated));
         }
-        toast.success('Chat background updated successfully');
+        toast.success('Tutor background updated');
       } catch {
-        toast.error('Failed to upload chat background');
+        toast.error('Failed to upload the Tutor background');
       } finally {
         setBackgroundLoading(false);
       }
@@ -208,9 +221,9 @@ export const ProfilePage: React.FC = () => {
         const updated = { ...currentUser, chat_background: null, chat_background_url: null };
         localStorage.setItem('user_data', JSON.stringify(updated));
       }
-      toast.success('Chat background removed');
+      toast.success('Tutor background removed');
     } catch {
-      toast.error('Failed to remove chat background');
+      toast.error('Failed to remove the Tutor background');
     } finally {
       setBackgroundLoading(false);
     }
@@ -249,9 +262,11 @@ export const ProfilePage: React.FC = () => {
     };
   }, []);
 
+  // Signing out belongs to the auth store end to end; the protected routes
+  // redirect to the sign-in page once the session is gone.
   const handleLogout = async () => {
+    setShowLogoutModal(false);
     await logout();
-    navigate('/auth/login');
   };
 
   if (!user) return null;
@@ -385,22 +400,20 @@ export const ProfilePage: React.FC = () => {
 
               {/* Student Type */}
               <div>
-                <label className="block text-sm font-heading font-semibold mb-2 text-pg-navy">Student Type</label>
-                <div className="relative">
-                  <select
-                    value={profileForm.studentType}
-                    onChange={(e) => setProfileForm({ ...profileForm, studentType: e.target.value })}
-                    disabled={!isEditing}
-                    className="w-full px-4 py-3 pr-10 border-2 border-pg-navy rounded-xl focus:ring-2 focus:ring-pg-coral bg-pg-surface text-pg-text font-body outline-none disabled:opacity-50 disabled:bg-pg-cream/30 appearance-none cursor-pointer"
-                  >
-                    <option value="elementary">Elementary</option>
-                    <option value="middle_school">Middle School</option>
-                    <option value="high_school">High School</option>
-                    <option value="college">College</option>
-                    <option value="adult">Adult Learner</option>
-                  </select>
-                  <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 w-5 h-5 text-pg-text-secondary pointer-events-none" />
-                </div>
+                <label htmlFor="profile-student-type" className="block text-sm font-heading font-semibold mb-2 text-pg-navy">Student Type</label>
+                <Select
+                  id="profile-student-type"
+                  data-testid="profile-student-type"
+                  value={profileForm.studentType}
+                  onChange={(e) => setProfileForm({ ...profileForm, studentType: e.target.value })}
+                  disabled={!isEditing}
+                  options={
+                    STUDENT_TYPE_OPTIONS.some((option) => option.value === profileForm.studentType)
+                      ? STUDENT_TYPE_OPTIONS
+                      : [...STUDENT_TYPE_OPTIONS, { value: profileForm.studentType, label: profileForm.studentType }]
+                  }
+                  className="py-3 font-body text-base"
+                />
               </div>
             </div>
 
@@ -429,7 +442,7 @@ export const ProfilePage: React.FC = () => {
                     setProfileForm({
                       name: user.name || '',
                       username: user.username || '',
-                      studentType: user.student_type || 'high_school',
+                      studentType: studentTypeOf(user),
                     });
                   }}
                   className="px-4 py-2 rounded-xl border-2 border-pg-navy bg-pg-surface hover:bg-pg-cream transition-all font-heading font-semibold text-pg-navy cursor-pointer"
@@ -502,11 +515,11 @@ export const ProfilePage: React.FC = () => {
 
               <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
                 {unlockedAchievements.map((achievement, index) => {
-                  const color = getAccentColor(index);
+                  const accent = accentAt(index);
                   return (
                     <div
                       key={achievement.key}
-                      className={`border-2 border-pg-navy rounded-xl p-4 text-center transition-all cursor-pointer hover:-translate-y-1 bg-pg-${color} shadow-clay-${color}`}
+                      className={cn('border-2 border-pg-navy rounded-xl p-4 text-center', accent.bg, accent.shadow)}
                     >
                       <div className="text-3xl mb-2">{achievement.icon}</div>
                       <div className="text-sm font-heading font-semibold text-[#1A2B4A] dark:text-pg-text">{achievement.name}</div>
@@ -541,7 +554,7 @@ export const ProfilePage: React.FC = () => {
               className="w-full md:w-auto px-6 py-3 border-2 border-pg-navy rounded-xl bg-pg-surface hover:bg-pg-teal/10 transition-all cursor-pointer hover:-translate-y-0.5 flex items-center gap-3 font-body font-semibold text-pg-text"
             >
               <Image className="w-5 h-5" />
-              Chat Background
+              Tutor background
             </button>
           </div>
 
@@ -695,11 +708,11 @@ export const ProfilePage: React.FC = () => {
           </div>
         )}
 
-          {/* Chat Background Modal */}
+          {/* Tutor background modal */}
           {showBackgroundModal && (
             <div className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center z-50 p-4">
               <div className="border-3 border-pg-navy rounded-2xl bg-pg-surface shadow-clay-teal max-w-md w-full p-6">
-              <h3 className="text-xl font-heading font-bold text-pg-navy mb-6">Chat Background</h3>
+              <h3 className="text-xl font-heading font-bold text-pg-navy mb-6">Tutor background</h3>
 
               {/* Current Background Preview */}
               {chatBackground ? (
@@ -708,7 +721,7 @@ export const ProfilePage: React.FC = () => {
                   <div className="relative rounded-xl overflow-hidden h-48 border-2 border-pg-navy">
                     <img
                       src={chatBackground}
-                      alt="Chat background"
+                      alt="Tutor background"
                       className="w-full h-full object-cover"
                     />
                     <div className="absolute inset-0 bg-black/30" />

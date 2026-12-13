@@ -91,22 +91,28 @@ const currentEnvironment = environments[env] || environments.development;
 
 // Validate environment
 function validateEnvironment() {
+  // Only what the server cannot run without. AI provider keys are optional:
+  // without them the AI endpoints answer 503 and everything else works.
   const required = [
-    'SUPABASE_URL',
-    'SUPABASE_SERVICE_KEY',
-    'JWT_SECRET',
-    'BETTER_AUTH_SECRET',
-    'OPENAI_API_KEY',
-    'DATABASE_URL'
+    'DATABASE_URL',
+    'BETTER_AUTH_SECRET'
   ];
-  
+
   const missing = required.filter(key => !process.env[key]);
-  
+
   if (missing.length > 0 && env !== 'development') {
     console.error('Missing required environment variables:', missing);
     process.exit(1);
   }
-  
+
+  if (missing.length > 0) {
+    console.warn('Warning: missing environment variables (required outside development):', missing);
+  }
+
+  if (!process.env.OPENAI_API_KEY && !process.env.GOOGLE_API_KEY) {
+    console.warn('Warning: no AI provider key set (OPENAI_API_KEY / GOOGLE_API_KEY); AI features are disabled');
+  }
+
   if (env === 'production') {
     if (!process.env.POSTHOG_API_KEY) {
       console.warn('Warning: POSTHOG_API_KEY not set for production environment');

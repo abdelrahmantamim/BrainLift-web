@@ -4,17 +4,26 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { FileUploadModal } from './FileUploadModal';
-import { fileService } from '@/services/file.service';
+import { sync, useOnline } from '@/sync';
+import { checkAndGate } from '@/utils/limits';
 import toast from 'react-hot-toast';
 
 // Mock dependencies
-vi.mock('@/services/file.service');
+vi.mock('@/sync', () => ({
+  sync: { uploads: { enqueue: vi.fn() } },
+  useOnline: vi.fn(() => true),
+}));
+vi.mock('@/utils/limits', () => ({
+  checkAndGate: vi.fn(async () => true),
+}));
 vi.mock('react-hot-toast', () => ({
   default: {
     success: vi.fn(),
     error: vi.fn(),
   },
 }));
+
+const enqueue = vi.mocked(sync.uploads.enqueue);
 
 function renderModal(props: React.ComponentProps<typeof FileUploadModal>) {
   const queryClient = new QueryClient({
@@ -38,6 +47,9 @@ describe('FileUploadModal', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(useOnline).mockReturnValue(true);
+    vi.mocked(checkAndGate).mockResolvedValue(true);
+    enqueue.mockResolvedValue([]);
   });
 
   it('renders nothing when isOpen is false', () => {
@@ -91,8 +103,10 @@ describe('FileUploadModal', () => {
     expect(screen.queryByText('large.pdf')).not.toBeInTheDocument();
   });
 
-  it.skip('validates file type and shows error for unsupported types', async () => {
-    const user = userEvent.setup();
+  it('validates file type and shows error for unsupported types', async () => {
+    // The picker's own filter (`accept`) would never hand over this file; a
+    // drop or a renamed file can, and that is what the component must refuse.
+    const user = userEvent.setup({ applyAccept: false });
     renderModal({ ...defaultProps });
     
     const unsupportedFile = new File(['test'], 'test.exe', { type: 'application/x-msdownload' });
@@ -166,138 +180,109 @@ describe('FileUploadModal', () => {
     expect(screen.queryByText('test.pdf')).not.toBeInTheDocument();
   });
 
-  it('uploads files successfully', async () => {
+  it('hands the chosen files to the upload queue and closes', async () => {
     const user = userEvent.setup();
-    const mockUpload = vi.fn().mockResolvedValue(undefined);
-    vi.mocked(fileService).uploadMultipleFiles = mockUpload;
-    
     renderModal({ ...defaultProps });
-    
+
     const file = new File(['test content'], 'test.pdf', { type: 'application/pdf' });
-    const fileInput = document.getElementById('file-input') as HTMLInputElement;
-    
-    await user.upload(fileInput, file);
-    
-    const uploadButton = screen.getByText('Upload 1 File');
-    await user.click(uploadButton);
-    
+    await user.upload(screen.getByTestId('file-upload-input'), file);
+    await user.click(screen.getByText('Upload 1 File'));
+
     await waitFor(() => {
-      expect(mockUpload).toHaveBeenCalledWith(
-        [file],
-        undefined,
-        expect.any(Function)
-      );
-      expect(toast.success).toHaveBeenCalledWith('Successfully uploaded 1 file(s)');
+      expect(enqueue).toHaveBeenCalledWith([file], { folderId: null });
+      expect(toast.success).toHaveBeenCalledWith('1 file added — uploading now');
       expect(mockOnUploadComplete).toHaveBeenCalled();
       expect(mockOnClose).toHaveBeenCalled();
     });
+    expect(checkAndGate).toHaveBeenCalledWith('file_upload', 'file_upload');
   });
 
-  it('handles upload errors', async () => {
+  it('offline: choosing files still works, and says where they are until the connection returns', async () => {
     const user = userEvent.setup();
-    const mockUpload = vi.fn().mockRejectedValue(new Error('Upload failed'));
-    vi.mocked(fileService).uploadMultipleFiles = mockUpload;
-    
+    vi.mocked(useOnline).mockReturnValue(false);
     renderModal({ ...defaultProps });
-    
-    const file = new File(['test content'], 'test.pdf', { type: 'application/pdf' });
-    const fileInput = document.getElementById('file-input') as HTMLInputElement;
-    
-    await user.upload(fileInput, file);
-    
-    const uploadButton = screen.getByText('Upload 1 File');
-    await user.click(uploadButton);
-    
+
+    expect(screen.getByTestId('file-upload-offline-note')).toHaveTextContent(
+      "You're offline. Files you choose are saved on this device and upload when you're back online.",
+    );
+    const files = [
+      new File(['one'], 'one.pdf', { type: 'application/pdf' }),
+      new File(['two'], 'two.txt', { type: 'text/plain' }),
+    ];
+    await user.upload(screen.getByTestId('file-upload-input'), files);
+    await user.click(screen.getByText('Upload 2 Files'));
+
     await waitFor(() => {
-      expect(toast.error).toHaveBeenCalledWith('Failed to upload files');
-      expect(mockOnUploadComplete).not.toHaveBeenCalled();
-      expect(mockOnClose).not.toHaveBeenCalled();
+      expect(enqueue).toHaveBeenCalledWith(files, { folderId: null });
+      expect(toast.success).toHaveBeenCalledWith("2 files saved on this device — they will upload when you're back online");
+      expect(mockOnClose).toHaveBeenCalled();
     });
+    // The plan allowance cannot be checked without a connection; the server decides when the file is sent.
+    expect(checkAndGate).not.toHaveBeenCalled();
   });
 
-  it('shows upload progress', async () => {
-    const user = userEvent.setup();
-    let progressCallback: ((fileName: string, progress: number) => void) | undefined;
-    
-    const mockUpload = vi.fn().mockImplementation((_files: File[], _folderId?: string, callback?: (fileName: string, progress: number) => void) => {
-      progressCallback = callback;
-      return new Promise((resolve) => {
-        setTimeout(() => {
-          callback?.('test.pdf', 50);
-          resolve(undefined);
-        }, 100);
-      });
-    });
-    
-    vi.mocked(fileService).uploadMultipleFiles = mockUpload;
-    
+  it('shows no offline note while online', () => {
     renderModal({ ...defaultProps });
-    
-    const file = new File(['test content'], 'test.pdf', { type: 'application/pdf' });
-    const fileInput = document.getElementById('file-input') as HTMLInputElement;
-    
-    await user.upload(fileInput, file);
-    
-    const uploadButton = screen.getByText('Upload 1 File');
-    await user.click(uploadButton);
-    
-    await waitFor(() => {
-      expect(screen.getByText('Uploading...')).toBeInTheDocument();
-    });
-    
-    // Call progress callback
-    if (progressCallback) {
-      progressCallback('test.pdf', 50);
-    }
-    
-    await waitFor(() => {
-      expect(screen.getByText('Uploading... 50%')).toBeInTheDocument();
-    });
+    expect(screen.queryByTestId('file-upload-offline-note')).not.toBeInTheDocument();
   });
 
-  it('disables buttons during upload', async () => {
+  it('says why when the files cannot be stored on the device, and keeps the selection', async () => {
     const user = userEvent.setup();
-    const mockUpload = vi.fn().mockImplementation(() => new Promise(() => {})); // Never resolves
-    vi.mocked(fileService).uploadMultipleFiles = mockUpload;
-    
+    enqueue.mockRejectedValue(new Error("Couldn't save — storage is full"));
     renderModal({ ...defaultProps });
-    
-    const file = new File(['test content'], 'test.pdf', { type: 'application/pdf' });
-    const fileInput = document.getElementById('file-input') as HTMLInputElement;
-    
-    await user.upload(fileInput, file);
-    
-    const uploadButton = screen.getByText('Upload 1 File');
-    await user.click(uploadButton);
-    
+
+    await user.upload(screen.getByTestId('file-upload-input'), new File(['test content'], 'test.pdf', { type: 'application/pdf' }));
+    await user.click(screen.getByText('Upload 1 File'));
+
     await waitFor(() => {
+      expect(toast.error).toHaveBeenCalledWith("Couldn't save — storage is full");
+    });
+    expect(mockOnUploadComplete).not.toHaveBeenCalled();
+    expect(mockOnClose).not.toHaveBeenCalled();
+    expect(screen.getByText('test.pdf')).toBeInTheDocument();
+    expect(screen.getByText('Upload 1 File')).toBeEnabled();
+  });
+
+  it('queues nothing when the plan allowance is used up', async () => {
+    const user = userEvent.setup();
+    vi.mocked(checkAndGate).mockResolvedValue(false);
+    renderModal({ ...defaultProps });
+
+    await user.upload(screen.getByTestId('file-upload-input'), new File(['x'], 'test.pdf', { type: 'application/pdf' }));
+    await user.click(screen.getByText('Upload 1 File'));
+
+    await waitFor(() => expect(checkAndGate).toHaveBeenCalled());
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(mockOnClose).not.toHaveBeenCalled();
+  });
+
+  it('disables buttons while the files are being stored', async () => {
+    const user = userEvent.setup();
+    enqueue.mockImplementation(() => new Promise(() => {})); // Never resolves
+    renderModal({ ...defaultProps });
+
+    await user.upload(screen.getByTestId('file-upload-input'), new File(['test content'], 'test.pdf', { type: 'application/pdf' }));
+    await user.click(screen.getByText('Upload 1 File'));
+
+    await waitFor(() => {
+      expect(screen.getByText('Adding...')).toBeInTheDocument();
       expect(screen.getByText('Cancel')).toBeDisabled();
       expect(screen.getByRole('button', { name: '' })).toBeDisabled(); // Close button
+      expect(screen.getByTestId('file-upload-submit')).toBeDisabled();
     });
   });
 
-  it('passes folderId to upload service when provided', async () => {
+  it('passes folderId to the upload queue when provided', async () => {
     const user = userEvent.setup();
-    const mockUpload = vi.fn().mockResolvedValue(undefined);
-    vi.mocked(fileService).uploadMultipleFiles = mockUpload;
-    
     const folderId = 'folder123';
     renderModal({ ...defaultProps, folderId });
-    
+
     const file = new File(['test content'], 'test.pdf', { type: 'application/pdf' });
-    const fileInput = document.getElementById('file-input') as HTMLInputElement;
-    
-    await user.upload(fileInput, file);
-    
-    const uploadButton = screen.getByText('Upload 1 File');
-    await user.click(uploadButton);
-    
+    await user.upload(screen.getByTestId('file-upload-input'), file);
+    await user.click(screen.getByText('Upload 1 File'));
+
     await waitFor(() => {
-      expect(mockUpload).toHaveBeenCalledWith(
-        [file],
-        folderId,
-        expect.any(Function)
-      );
+      expect(enqueue).toHaveBeenCalledWith([file], { folderId });
     });
   });
 });

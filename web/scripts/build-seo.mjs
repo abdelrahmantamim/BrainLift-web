@@ -582,9 +582,9 @@ Disallow: /quizzes
 Disallow: /quiz/
 Disallow: /profile
 Disallow: /settings
-Disallow: /test-endpoints
 Disallow: /auth/reset-password
-Disallow: /auth/apple/
+Disallow: /auth/callback
+Disallow: /auth/complete-profile
 Disallow: /api/
 
 Sitemap: ${SITE}/sitemap.xml

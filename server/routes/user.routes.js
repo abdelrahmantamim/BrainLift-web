@@ -1,14 +1,51 @@
 import express from 'express';
 import authPool from '../utils/pgPool.js';
 import { authMiddleware, requireAuth } from '../middleware/auth.middleware.js';
-import { getSupabase } from '../config/services.config.js';
+import { getDb } from '../config/services.config.js';
 import userProfileCache from '../utils/userProfileCache.js';
 import { cacheMiddleware, invalidateCache, cacheConfigs } from '../middleware/cache.middleware.js';
 import { getSubscriptionInfo } from '../middleware/subscriptionLimits.middleware.js';
 import { requirePaidWeb } from '../middleware/requirePaidWeb.middleware.js';
 import { deleteAccountData } from '../services/accountDeletion.service.js';
+import { query } from '../db/index.js';
+import { updateProfileSchema, blockUserSchema } from '../schemas/user.schemas.js';
+import { StudyError, isUuid, isUnavailable as isTransient, sendStudyError, validationError } from '../utils/studyErrors.js';
 
 const router = express.Router();
+
+// invalidateCache() substitutes the literal ":userId" (colon included), so the
+// key's own separator is written twice; the single-colon form is kept for a
+// middleware that substitutes "userId" alone.
+const PROFILE_CACHE = ['user', 'dashboard'].flatMap((prefix) => [`${prefix}::userId:*`, `${prefix}:userId:*`]);
+
+function parseBody(schema, body, code) {
+  const parsed = schema.safeParse(body ?? {});
+  if (!parsed.success) throw validationError(parsed.error, code);
+  return parsed.data;
+}
+
+// One blocked account as the API returns it. The flat fields are the current
+// shape; `blocked_user`, `blocked_user_id` and `blocked_at` are what older
+// clients read.
+function toBlockedUser(row) {
+  return {
+    id: row.id,
+    blockedUserId: row.blocked_user_id,
+    email: row.email,
+    name: row.full_name || null,
+    avatarUrl: row.avatar_url || null,
+    reason: row.reason || null,
+    blockedAt: row.blocked_at,
+    blocked_user_id: row.blocked_user_id,
+    blocked_at: row.blocked_at,
+    blocked_user: {
+      id: row.blocked_user_id,
+      email: row.email,
+      full_name: row.full_name || null,
+      avatar_url: row.avatar_url || null,
+    },
+  };
+}
 
 // Auth middleware is already applied at the server level before this router
 // router.use(authMiddleware); // Removed to prevent overriding req.userId
@@ -18,10 +55,10 @@ router.get('/profile', cacheMiddleware(cacheConfigs.userProfile), async (req, re
   console.log('Fetching profile for user:', req.userId, 'User object:', req.user);
   
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Get user profile - explicitly select all columns including preferences JSONB
-    const { data: profile, error } = await supabase
+    const { data: profile, error } = await db
       .from('profiles')
       .select('id, email, full_name, avatar_url, chat_background_url, student_type, preferences, subscription_tier, created_at, updated_at')
       .eq('id', req.userId)
@@ -52,7 +89,7 @@ router.get('/profile', cacheMiddleware(cacheConfigs.userProfile), async (req, re
     
     // Count quizzes taken
     console.log('[Profile] Counting quiz attempts for user:', req.userId);
-    const { count: totalQuizzes, error: quizError } = await supabase
+    const { count: totalQuizzes, error: quizError } = await db
       .from('quiz_attempts')
       .select('*', { count: 'exact', head: true })
       .eq('user_id', req.userId);
@@ -60,14 +97,14 @@ router.get('/profile', cacheMiddleware(cacheConfigs.userProfile), async (req, re
     console.log('[Profile] Total quizzes:', totalQuizzes, 'Error:', quizError);
     
     // Count quizzes in last 7 days
-    const { count: weeklyQuizzes } = await supabase
+    const { count: weeklyQuizzes } = await db
       .from('quiz_attempts')
       .select('*', { count: 'exact', head: true })
       .eq('user_id', req.userId)
       .gte('created_at', sevenDaysAgo.toISOString());
     
     // Count questions answered
-    const { data: attempts } = await supabase
+    const { data: attempts } = await db
       .from('quiz_attempts')
       .select('total_questions')
       .eq('user_id', req.userId);
@@ -75,13 +112,13 @@ router.get('/profile', cacheMiddleware(cacheConfigs.userProfile), async (req, re
     const totalQuestions = attempts?.reduce((sum, attempt) => sum + (attempt.total_questions || 0), 0) || 0;
     
     // Count chat sessions
-    const { count: totalSessions } = await supabase
+    const { count: totalSessions } = await db
       .from('chat_conversations')
       .select('*', { count: 'exact', head: true })
       .eq('user_id', req.userId);
     
     // Count weekly sessions
-    const { count: weeklySessions } = await supabase
+    const { count: weeklySessions } = await db
       .from('chat_conversations')
       .select('*', { count: 'exact', head: true })
       .eq('user_id', req.userId)
@@ -90,7 +127,7 @@ router.get('/profile', cacheMiddleware(cacheConfigs.userProfile), async (req, re
     // Check if user has OAuth accounts linked
     let hasOAuthAccount = false;
     try {
-      const oauthAccountResult = await authPool.query(
+      const oauthAccountResult = await query(
         'SELECT id FROM "account" WHERE "userId" = $1 AND "providerId" IN ($2, $3)',
         [req.userId, 'google', 'apple']
       );
@@ -145,51 +182,44 @@ router.get('/profile', cacheMiddleware(cacheConfigs.userProfile), async (req, re
 });
 
 // Update user profile
-router.put('/profile', invalidateCache(['user:userId:*', 'dashboard:userId:*']), async (req, res) => {
-  const { name, studentType, student_type, preferences } = req.body;
-  
-  console.log('[Profile] PUT /profile request body:', {
-    name,
-    studentType,
-    student_type,
-    preferences
-  });
+router.put('/profile', invalidateCache(PROFILE_CACHE), async (req, res) => {
+  // Only the fields in the schema are read. role, subscription tier, email and
+  // ids cannot be changed here, whatever the body contains.
+  const parsedBody = updateProfileSchema.safeParse(req.body ?? {});
+  if (!parsedBody.success) {
+    return sendStudyError(res, validationError(parsedBody.error));
+  }
+  const { name, studentType, student_type, preferences } = parsedBody.data;
   
   // Handle both snake_case and camelCase for student type
-  const actualStudentType = studentType || student_type;
+  const actualStudentType = studentType ?? student_type ?? undefined;
   
   console.log('Updating profile for user:', req.userId);
   console.log('Student type received:', actualStudentType);
   
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     
-    // Also update the Better Auth user table if name is provided
+    // Keep the account's display name in step with the profile. The account
+    // row and the profile share one id (req.userId).
     if (name !== undefined) {
-      console.log('Updating Better Auth user name for:', req.userId);
-      const { error: userUpdateError } = await supabase
-        .from('user')
-        .update({ 
-          name: name,
-          updatedAt: new Date().toISOString()
-        })
-        .eq('id', req.userId);
-      
-      if (userUpdateError) {
-        console.error('Error updating Better Auth user name:', userUpdateError);
+      try {
+        await query('UPDATE "user" SET name = $1, "updatedAt" = NOW() WHERE id = $2', [name, req.userId]);
+      } catch (userUpdateError) {
+        if (isTransient(userUpdateError)) throw userUpdateError;
+        console.error('Error updating account name:', userUpdateError?.message);
         // Continue anyway - profile update is more important
-      } else {
-        console.log('Successfully updated Better Auth user name');
       }
     }
     
     // First check if profile exists
-    const { data: existingProfile, error: checkError } = await supabase
+    const { data: existingProfile, error: checkError } = await db
       .from('profiles')
       .select('*')
       .eq('id', req.userId)
       .single();
     
+    if (isTransient(checkError)) throw checkError;
     if (checkError && checkError.code === 'PGRST116') {
       // Profile doesn't exist, create it first
       console.log('Profile not found, creating new profile for user:', req.userId);
@@ -207,7 +237,7 @@ router.put('/profile', invalidateCache(['user:userId:*', 'dashboard:userId:*']),
         updated_at: new Date().toISOString()
       };
       
-      const { data: newProfile, error: createError } = await supabase
+      const { data: newProfile, error: createError } = await db
         .from('profiles')
         .insert([createData])
         .select()
@@ -261,14 +291,12 @@ router.put('/profile', invalidateCache(['user:userId:*', 'dashboard:userId:*']),
       newStudentType: actualStudentType
     });
     
-    console.log('[Profile] Update data being sent to database:', JSON.stringify(updateData, null, 2));
-    
     // Ensure preferences is properly formatted for JSONB column
     if (updateData.preferences) {
       updateData.preferences = JSON.parse(JSON.stringify(updateData.preferences));
     }
     
-    const { data: profile, error } = await supabase
+    const { data: profile, error } = await db
       .from('profiles')
       .update(updateData)
       .eq('id', req.userId)
@@ -276,6 +304,7 @@ router.put('/profile', invalidateCache(['user:userId:*', 'dashboard:userId:*']),
       .single();
     
     if (error) {
+      if (isTransient(error)) throw error;
       console.error('Error updating profile:', error);
       return res.status(500).json({ error: { message: 'Failed to update profile' } });
     }
@@ -317,7 +346,7 @@ router.put('/profile', invalidateCache(['user:userId:*', 'dashboard:userId:*']),
     res.json(responseData);
   } catch (error) {
     console.error('Profile update error:', error);
-    res.status(500).json({ error: { message: 'Failed to update profile' } });
+    sendStudyError(res, error, { message: 'Failed to update profile' });
   }
 });
 
@@ -327,9 +356,9 @@ router.post('/avatar', requirePaidWeb, async (req, res) => {
   console.log('Updating avatar for user:', req.userId);
   
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     
-    const { data: profile, error } = await supabase
+    const { data: profile, error } = await db
       .from('profiles')
       .update({ 
         avatar_url: avatarUrl,
@@ -363,9 +392,9 @@ router.post('/chat-background', requirePaidWeb, async (req, res) => {
   console.log('Updating chat background for user:', req.userId);
   
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     
-    const { data: profile, error } = await supabase
+    const { data: profile, error } = await db
       .from('profiles')
       .update({ 
         chat_background_url: background,
@@ -398,10 +427,10 @@ router.get('/stats', requirePaidWeb, async (req, res) => {
   console.log('Fetching stats for user:', req.userId);
   
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Try to use optimized function first
-    const { data: stats, error: statsError } = await supabase
+    const { data: stats, error: statsError } = await db
       .rpc('get_user_stats', { p_user_id: req.userId })
       .single();
     
@@ -427,7 +456,7 @@ router.get('/stats', requirePaidWeb, async (req, res) => {
     const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
     
     // Get quiz attempts with scores
-    const { data: quizAttempts, error: quizError } = await supabase
+    const { data: quizAttempts, error: quizError } = await db
       .from('quiz_attempts')
       .select('score, total_questions, created_at')
       .eq('user_id', req.userId)
@@ -458,12 +487,12 @@ router.get('/stats', requirePaidWeb, async (req, res) => {
       : 0;
     
     // Get chat sessions
-    const { count: totalSessions } = await supabase
+    const { count: totalSessions } = await db
       .from('chat_conversations')
       .select('*', { count: 'exact', head: true })
       .eq('user_id', req.userId);
     
-    const { count: weeklySessions } = await supabase
+    const { count: weeklySessions } = await db
       .from('chat_conversations')
       .select('*', { count: 'exact', head: true })
       .eq('user_id', req.userId)
@@ -490,10 +519,10 @@ router.post('/reset-stats', requirePaidWeb, async (req, res) => {
   console.log('Resetting user statistics for:', req.userId);
   
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Reset quiz attempts
-    await supabase
+    await db
       .from('quiz_attempts')
       .delete()
       .eq('user_id', req.userId);
@@ -507,127 +536,95 @@ router.post('/reset-stats', requirePaidWeb, async (req, res) => {
   }
 });
 
-// Get user blocklist
-router.get('/blocklist', requirePaidWeb, async (req, res) => {
+// Blocked users. Available to every signed-in user: being able to block
+// someone is a safety control, not a paid feature.
+router.get('/blocklist', async (req, res) => {
   try {
-    const supabase = getSupabase();
-    
-    const { data: blockedUsers, error } = await supabase
-      .from('user_blocklist')
-      .select(`
-        *,
-        blocked_user:profiles!user_blocklist_blocked_user_id_fkey(
-          id,
-          email,
-          full_name,
-          avatar_url
-        )
-      `)
-      .eq('user_id', req.userId)
-      .order('blocked_at', { ascending: false });
-    
-    if (error) throw error;
-    
-    res.json({
-      success: true,
-      blockedUsers: blockedUsers || []
-    });
+    // The join leaves out blocks whose account no longer exists.
+    const { rows } = await query(
+      `SELECT b.id, b.blocked_user_id, b.reason, b.blocked_at, p.email, p.full_name, p.avatar_url
+         FROM user_blocklist b
+         JOIN profiles p ON p.id = b.blocked_user_id
+        WHERE b.user_id = $1
+        ORDER BY b.blocked_at DESC, b.id`,
+      [req.userId],
+    );
+    res.json({ success: true, blockedUsers: rows.map(toBlockedUser) });
   } catch (error) {
-    console.error('Error fetching blocklist:', error);
-    res.status(500).json({
-      success: false,
-      error: error.message
-    });
+    console.error('Error fetching blocklist:', error?.message);
+    sendStudyError(res, error, { message: 'Failed to load blocked users', legacySuccessFlag: true });
   }
 });
 
 // Block a user
-router.post('/blocklist', requirePaidWeb, async (req, res) => {
+router.post('/blocklist', async (req, res) => {
   try {
-    const { userEmail, reason } = req.body;
-    const supabase = getSupabase();
-    
-    // Get user ID from email
-    const { data: userToBlock, error: userError } = await supabase
-      .from('profiles')
-      .select('id')
-      .eq('email', userEmail)
-      .single();
-    
-    if (userError || !userToBlock) {
-      return res.status(404).json({
-        success: false,
-        error: 'User not found'
-      });
+    const { userEmail, reason } = parseBody(blockUserSchema, req.body);
+
+    const target = await query(
+      'SELECT id, email, full_name, avatar_url FROM profiles WHERE lower(email) = $1 ORDER BY created_at LIMIT 1',
+      [userEmail],
+    );
+    const userToBlock = target.rows[0];
+    if (!userToBlock) {
+      throw new StudyError(404, 'USER_NOT_FOUND', 'No account uses that email address');
     }
-    
-    // Don't allow blocking yourself
-    if (userToBlock.id === req.userId) {
-      return res.status(400).json({
-        success: false,
-        error: 'You cannot block yourself'
-      });
+    if (String(userToBlock.id) === String(req.userId)) {
+      throw new StudyError(400, 'CANNOT_BLOCK_SELF', 'You cannot block yourself');
     }
-    
-    // Add to blocklist
-    const { data, error } = await supabase
-      .from('user_blocklist')
-      .insert({
-        user_id: req.userId,
-        blocked_user_id: userToBlock.id,
-        reason
-      })
-      .select()
-      .single();
-    
-    if (error) {
-      if (error.code === '23505') { // Unique constraint violation
-        return res.status(409).json({
-          success: false,
-          error: 'User is already blocked'
-        });
-      }
-      throw error;
+
+    let inserted;
+    try {
+      inserted = await query(
+        `INSERT INTO user_blocklist (user_id, blocked_user_id, reason)
+         SELECT $1, $2, $3
+          WHERE NOT EXISTS (SELECT 1 FROM user_blocklist WHERE user_id = $1 AND blocked_user_id = $2)
+         RETURNING id, user_id, blocked_user_id, reason, blocked_at`,
+        [req.userId, userToBlock.id, reason ?? null],
+      );
+    } catch (insertError) {
+      if (insertError.code !== '23505') throw insertError; // lost a race with the same request
+      inserted = { rows: [] };
     }
-    
+    if (!inserted.rows[0]) {
+      throw new StudyError(409, 'ALREADY_BLOCKED', 'User is already blocked');
+    }
+
     res.json({
       success: true,
       message: 'User blocked successfully',
-      data
+      data: inserted.rows[0],
+      blockedUser: toBlockedUser({ ...inserted.rows[0], ...userToBlock, id: inserted.rows[0].id }),
     });
   } catch (error) {
-    console.error('Error blocking user:', error);
-    res.status(500).json({
-      success: false,
-      error: error.message
-    });
+    if (!(error instanceof StudyError)) console.error('Error blocking user:', error?.message);
+    sendStudyError(res, error, { message: 'Failed to block user', legacySuccessFlag: true });
   }
 });
 
 // Unblock a user
-router.delete('/blocklist/:blockedUserId', requirePaidWeb, async (req, res) => {
+router.delete('/blocklist/:blockedUserId', async (req, res) => {
   try {
     const { blockedUserId } = req.params;
-    const supabase = getSupabase();
-    
-    const { error } = await supabase
-      .from('user_blocklist')
-      .delete()
-      .eq('user_id', req.userId)
-      .eq('blocked_user_id', blockedUserId);
-    
-    if (error) throw error;
-    
+    if (!isUuid(blockedUserId)) {
+      throw new StudyError(400, 'INVALID_USER_ID', 'That is not a valid user id');
+    }
+
+    const removed = await query(
+      'DELETE FROM user_blocklist WHERE user_id = $1 AND blocked_user_id = $2 RETURNING id',
+      [req.userId, blockedUserId],
+    );
+    if (removed.rowCount === 0) {
+      throw new StudyError(404, 'BLOCK_NOT_FOUND', 'That user is not blocked');
+    }
+
     res.json({
       success: true,
       message: 'User unblocked successfully'
     });
   } catch (error) {
-    console.error('Error unblocking user:', error);
-    res.status(500).json({
-      success: false,
-      error: error.message
-    });
+    if (!(error instanceof StudyError)) console.error('Error unblocking user:', error?.message);
+    sendStudyError(res, error, { message: 'Failed to unblock user', legacySuccessFlag: true });
   }
 });
 
@@ -646,7 +643,7 @@ router.get('/subscription', async (req, res) => {
 router.put('/sharing-preferences', requirePaidWeb, async (req, res) => {
   try {
     const { share_quiz_results, accept_shares_from_anyone } = req.body;
-    const supabase = getSupabase();
+    const db = getDb();
     
     const updates = {};
     if (share_quiz_results !== undefined) {
@@ -656,7 +653,7 @@ router.put('/sharing-preferences', requirePaidWeb, async (req, res) => {
       updates.accept_shares_from_anyone = accept_shares_from_anyone;
     }
     
-    const { data, error } = await supabase
+    const { data, error } = await db
       .from('profiles')
       .update(updates)
       .eq('id', req.userId)
@@ -666,7 +663,7 @@ router.put('/sharing-preferences', requirePaidWeb, async (req, res) => {
     if (error) throw error;
     
     // Invalidate user profile cache
-    await invalidateCache('userProfile', req.userId);
+    await invalidateCache(PROFILE_CACHE)(req, res, () => {});
     
     res.json({
       success: true,
@@ -691,7 +688,7 @@ router.delete('/account', async (req, res) => {
     await deleteAccountData({
       userId: req.userId,
       authUserId: req.user.id,
-      supabase: getSupabase(),
+      db: getDb(),
       authPool,
     });
 

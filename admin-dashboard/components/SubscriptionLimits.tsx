@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import axios from 'axios';
+import { API_URL, getAdminToken } from '../lib/api';
 import toast from 'react-hot-toast';
 
 type Period = 'lifetime' | 'weekly' | 'daily';
@@ -91,13 +92,7 @@ const SubscriptionLimits: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
 
-  const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api';
-
-  const getToken = () =>
-    document.cookie
-      .split('; ')
-      .find(row => row.startsWith('adminToken='))
-      ?.split('=')[1];
+  const getToken = getAdminToken;
 
   useEffect(() => {
     fetchLimits();

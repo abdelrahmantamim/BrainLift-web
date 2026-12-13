@@ -1,112 +1,133 @@
 // Unified Content Extractor
 // Ensures consistent content extraction across Chat, Quiz, and Flashcard generation
 
-import { getSupabase } from '../config/services.config.js';
+import { query } from '../db/index.js';
 import { createRequire } from 'module';
 const require = createRequire(import.meta.url);
 const { detectLanguage } = require('./languageDetection.cjs');
+const fileProcessor = require('../services/fileProcessor.cjs');
+
+/**
+ * One or more requested files have no usable text, so nothing can be generated
+ * from them. Routes answer with `status` and `{ error: { code, message } }`;
+ * the message names the file(s) and is written for the person who chose them.
+ */
+export class FileTextUnavailableError extends Error {
+  constructor(files) {
+    const list = Array.isArray(files) ? files : [files];
+    const names = list.map((file) => file.name || 'Untitled file');
+    const quoted = names.map((name) => `"${name}"`).join(', ');
+    super(
+      names.length === 1
+        ? `No text could be read from ${quoted}. Choose a different file, or upload a version that contains selectable text.`
+        : `No text could be read from these files: ${quoted}. Choose different files, or upload versions that contain selectable text.`
+    );
+    this.name = 'FileTextUnavailableError';
+    this.code = 'FILE_TEXT_UNAVAILABLE';
+    this.status = 422;
+    this.fileNames = names;
+    this.fileIds = list.map((file) => file.id);
+    this.fileName = names[0];
+  }
+}
+
+/** The file does not exist or belongs to someone else (the two are not told apart). */
+export class FileNotFoundError extends Error {
+  constructor(fileId) {
+    super('File not found');
+    this.name = 'FileNotFoundError';
+    this.code = 'FILE_NOT_FOUND';
+    this.status = 404;
+    this.fileId = fileId;
+  }
+}
+
+// PostgreSQL's "invalid input syntax" for a value that is not a valid id: no such row.
+const INVALID_ID = '22P02';
 
 export class UnifiedContentExtractor {
-  constructor() {
-    this.supabase = null;
-  }
-
-  /**
-   * Get Supabase instance (lazy loading)
-   */
-  getSupabaseInstance() {
-    if (!this.supabase) {
-      this.supabase = getSupabase();
-    }
-    return this.supabase;
-  }
-
   /**
    * Extract content from file chunks in a consistent way
    * @param {string} fileId - The file ID
-   * @param {string} userId - The user ID
+   * @param {string} userId - The user ID (only this user's files are readable)
    * @param {object} options - Extraction options
    * @returns {object} Extracted content with metadata
+   * @throws {FileNotFoundError} the file is not this user's
+   * @throws {FileTextUnavailableError} the file has no usable text
    */
   async extractFileContent(fileId, userId, options = {}) {
     const {
       includeImages = true,
       includeMetadata = true,
-      maxChunks = 10,
       purpose = 'general' // 'chat', 'quiz', 'flashcards'
     } = options;
 
+    let file;
+    let chunks;
     try {
-      // Get file info
-      const { data: file, error: fileError } = await this.getSupabaseInstance()
-        .from('files')
-        .select('*')
-        .eq('id', fileId)
-        .eq('user_id', userId)
-        .single();
+      const fileResult = await query(
+        'SELECT id, name, type FROM files WHERE id = $1 AND user_id = $2',
+        [fileId, userId]
+      );
+      file = fileResult.rows[0];
+      if (!file) throw new FileNotFoundError(fileId);
 
-      if (fileError || !file) {
-        throw new Error(`File not found: ${fileId}`);
-      }
-
-      // Get all chunks
-      const { data: chunks, error: chunksError } = await this.getSupabaseInstance()
-        .from('file_chunks')
-        .select('*')
-        .eq('file_id', fileId)
-        .order('chunk_index', { ascending: true });
-
-      if (chunksError || !chunks || chunks.length === 0) {
-        console.log(`[UnifiedContentExtractor] No chunks found for file: ${fileId}, checking if file needs processing...`);
-        
-        // Check if file exists and might need processing
-        if (file && file.url && !file.processing_status) {
-          console.log(`[UnifiedContentExtractor] File ${fileId} exists but has no chunks. It may need processing.`);
-          
-          // Return a message indicating the file needs processing
-          return {
-            fileId,
-            fileName: file.name,
-            fileType: file.type,
-            content: [],
-            metadata: {},
-            chunks: [],
-            extractedData: {
-              text: `File "${file.name}" is pending processing. Please wait for processing to complete or trigger reprocessing.`,
-              images: [],
-              tables: [],
-              exercises: [],
-              language: 'unknown',
-              metadata: {}
-            }
-          };
-        }
-        
-        throw new Error(`No chunks found for file: ${fileId}. File may not be properly processed.`);
-      }
-
-      // Process chunks based on type
-      const processedContent = this.processChunks(chunks, {
-        fileName: file.name,
-        fileType: file.type,
-        includeImages,
-        includeMetadata,
-        purpose
-      });
-
-      return {
-        fileId,
-        fileName: file.name,
-        fileType: file.type,
-        content: processedContent.content,
-        metadata: processedContent.metadata,
-        chunks: processedContent.chunks,
-        extractedData: processedContent.extractedData
-      };
+      const chunkResult = await query(
+        'SELECT id, chunk_index, content, metadata FROM file_chunks WHERE file_id = $1 ORDER BY chunk_index ASC',
+        [file.id]
+      );
+      chunks = chunkResult.rows;
     } catch (error) {
-      console.error('[UnifiedContentExtractor] Error:', error);
+      if (error.code === INVALID_ID) throw new FileNotFoundError(fileId);
       throw error;
     }
+
+    // Process chunks based on type
+    const processedContent = this.processChunks(chunks, {
+      fileName: file.name,
+      fileType: file.type,
+      includeImages,
+      includeMetadata,
+      purpose
+    });
+
+    // No chunks, or chunks without anything readable (a picture without text,
+    // a scan): say so instead of handing an empty or made-up text to a prompt.
+    if (!processedContent.extractedData.text) {
+      console.warn(`[UnifiedContentExtractor] No usable text for file ${file.id}`);
+      throw new FileTextUnavailableError(file);
+    }
+
+    return {
+      fileId,
+      fileName: file.name,
+      fileType: file.type,
+      content: processedContent.content,
+      metadata: processedContent.metadata,
+      chunks: processedContent.chunks,
+      extractedData: processedContent.extractedData
+    };
+  }
+
+  /**
+   * Extract several files at once. Resolves to one result per id, in order.
+   * When some have no usable text, throws a single FileTextUnavailableError
+   * naming all of them; a missing file or an unreachable database wins over that.
+   */
+  async extractFilesContent(fileIds, userId, options = {}) {
+    const settled = await Promise.allSettled(
+      fileIds.map((fileId) => this.extractFileContent(fileId, userId, options))
+    );
+
+    const failures = settled.filter((entry) => entry.status === 'rejected').map((entry) => entry.reason);
+    const other = failures.find((error) => !(error instanceof FileTextUnavailableError));
+    if (other) throw other;
+    if (failures.length > 0) {
+      throw new FileTextUnavailableError(
+        failures.flatMap((error) => error.fileNames.map((name, index) => ({ id: error.fileIds[index], name })))
+      );
+    }
+    return settled.map((entry) => entry.value);
   }
 
   /**
@@ -181,16 +202,30 @@ export class UnifiedContentExtractor {
   /**
    * Process individual chunk based on type
    */
-  processChunk(chunk, options) {
-    const { includeImages, includeMetadata, purpose } = options;
+  processChunk(rawChunk, options) {
+    const { includeImages, includeMetadata } = options;
+
+    // jsonb comes back parsed; a text column holding JSON does not.
+    let metadata = rawChunk.metadata;
+    if (typeof metadata === 'string') {
+      try { metadata = JSON.parse(metadata); } catch { metadata = {}; }
+    }
+    const chunk = { ...rawChunk, metadata: metadata || {} };
+
+    if (typeof chunk.content !== 'string') return null;
+
+    // Error notes and the placeholder notices older versions stored are not the file's content.
+    if (chunk.metadata.type === 'error') return null;
     
     // Handle image chunks
-    if (chunk.metadata && chunk.metadata.type === 'image') {
+    if (chunk.metadata.type === 'image') {
       return this.processImageChunk(chunk, includeImages, includeMetadata);
     }
+
+    if (fileProcessor.isPlaceholderText(chunk.content)) return null;
     
     // Handle text chunks
-    if (chunk.metadata && chunk.metadata.type === 'text') {
+    if (chunk.metadata.type === 'text') {
       return {
         type: 'text',
         text: chunk.content,
@@ -198,21 +233,31 @@ export class UnifiedContentExtractor {
       };
     }
     
-    // Handle structured data chunks
-    if (chunk.metadata && ['table', 'exercise', 'mathematics'].includes(chunk.metadata.type)) {
-      return {
+    // Handle structured data chunks. Their content is readable text; some
+    // producers store the structure itself as JSON.
+    if (['table', 'exercise', 'mathematics'].includes(chunk.metadata.type)) {
+      const result = {
         type: chunk.metadata.type,
         text: chunk.content,
-        metadata: chunk.metadata,
-        [chunk.metadata.type + 's']: [JSON.parse(chunk.content)]
+        metadata: chunk.metadata
       };
+      try {
+        const structured = JSON.parse(chunk.content);
+        if (structured && typeof structured === 'object') {
+          const key = chunk.metadata.type === 'mathematics' ? 'mathematics' : chunk.metadata.type + 's';
+          result[key] = [structured];
+        }
+      } catch {
+        // plain text: nothing structured to add
+      }
+      return result;
     }
     
     // Default text handling
     return {
       type: 'text',
       text: chunk.content,
-      metadata: chunk.metadata || {}
+      metadata: chunk.metadata
     };
   }
 
@@ -313,13 +358,10 @@ export class UnifiedContentExtractor {
 
       return result;
     } catch (error) {
-      console.error('[UnifiedContentExtractor] Error processing image chunk:', error);
-      // Fallback to treating as text
-      return {
-        type: 'text',
-        text: chunk.content,
-        metadata: chunk.metadata
-      };
+      // The chunk is a serialized picture, not prose: if it cannot be decoded
+      // there is no text to take from it (and its raw JSON is never text).
+      console.error('[UnifiedContentExtractor] Error processing image chunk:', error.message);
+      return null;
     }
   }
 

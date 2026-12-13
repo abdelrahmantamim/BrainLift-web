@@ -1,4 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import express from 'express';
+import request from 'supertest';
 
 const redisStore = new Map();
 const clearCachePattern = vi.fn(async (pattern) => {
@@ -15,8 +17,14 @@ vi.mock('../config/redis.config.js', () => ({
   clearCachePattern,
 }));
 
+// No database in this test: say it is reachable, so a cached answer is served.
+vi.mock('../db/index.js', async (importOriginal) => ({
+  ...(await importOriginal()),
+  databaseStatus: () => ({ ok: true }),
+}));
+
 vi.mock('../config/services.config.js', () => ({
-  getSupabase: vi.fn(),
+  getDb: vi.fn(),
 }));
 
 vi.mock('../middleware/auth.middleware.js', () => ({
@@ -35,7 +43,7 @@ vi.mock('../utils/serverLogger.js', () => ({
 }));
 
 const { default: statsRouter } = await import('../routes/stats.routes.js');
-const { clearDashboardCache } = await import('../middleware/cache.middleware.js');
+const { cacheMiddleware, clearDashboardCache } = await import('../middleware/cache.middleware.js');
 
 function dashboardCacheHandler() {
   const dashboardRoute = statsRouter.stack.find(
@@ -48,6 +56,7 @@ function response() {
   return {
     statusCode: 200,
     set: vi.fn(),
+    vary: vi.fn(),
     json: vi.fn(),
   };
 }
@@ -85,5 +94,39 @@ describe('dashboard cache invalidation', () => {
     const secondNext = vi.fn();
     await cache(request, response(), secondNext);
     expect(secondNext).toHaveBeenCalledOnce();
+  });
+});
+
+describe('cached answers in a browser shared by two accounts', () => {
+  beforeEach(() => {
+    redisStore.clear();
+  });
+
+  it('are marked as depending on who asks, on a first answer and on a cached one', async () => {
+    const app = express();
+    // What CORS has already said about the answer must stay.
+    app.use((_req, res, next) => {
+      res.vary('Origin');
+      next();
+    });
+    app.use((req, _res, next) => {
+      req.userId = req.get('authorization') === 'Bearer token-of-b' ? 'user-b' : 'user-a';
+      next();
+    });
+    app.get('/dashboard', cacheMiddleware({ ttl: 300, prefix: 'dashboard' }), (req, res) => res.json({ user: { id: req.userId } }));
+
+    const first = await request(app).get('/dashboard').set('Authorization', 'Bearer token-of-a');
+    const again = await request(app).get('/dashboard').set('Authorization', 'Bearer token-of-a');
+    const other = await request(app).get('/dashboard').set('Authorization', 'Bearer token-of-b');
+
+    expect([first.headers['x-cache'], again.headers['x-cache'], other.headers['x-cache']]).toEqual(['MISS', 'HIT', 'MISS']);
+    expect([first.body.user.id, again.body.user.id, other.body.user.id]).toEqual(['user-a', 'user-a', 'user-b']);
+    // The browser must ask again before reusing an answer, and is told that
+    // another Authorization header or cookie means another answer.
+    for (const response of [first, again, other]) {
+      expect(response.headers['cache-control']).toBe('private, no-cache');
+      const vary = response.headers.vary.split(',').map((name) => name.trim().toLowerCase());
+      expect(vary).toEqual(expect.arrayContaining(['origin', 'authorization', 'cookie']));
+    }
   });
 });

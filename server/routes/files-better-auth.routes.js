@@ -1,11 +1,14 @@
 import express from 'express';
-import path from 'path';
-import { promises as fs } from 'fs';
-import { authMiddleware, requireAuth } from '../middleware/auth.middleware.js';
-import { getSupabase } from '../config/services.config.js';
-import { getServiceSupabase } from '../utils/getServiceSupabase.js';
+import { getDb } from '../config/services.config.js';
+import { query, withTransaction } from '../db/index.js';
+import {
+  getStorage,
+  InvalidStorageKeyError,
+  StorageNotFoundError,
+  sendStorageUnavailable,
+} from '../storage/index.js';
 import { SUPPORTED_TYPES, getSupportedFormatsMessage } from '../utils/supportedTypes.js';
-import { createDynamicSingleUpload } from '../middleware/dynamicUpload.js';
+import { ALLOWED_UPLOAD_MIMES, createDynamicSingleUpload, getFileSizeLimit } from '../middleware/dynamicUpload.js';
 import { validateUpload, rateLimitUploads } from '../middleware/secureUpload.middleware.js';
 import { getTotalFileCount, getSubscriptionLimits, checkSubscriptionLimit } from '../middleware/subscriptionLimits.middleware.js';
 import { createRequire } from 'module';
@@ -13,164 +16,368 @@ import { createRequire } from 'module';
 const require = createRequire(import.meta.url);
 const fileProcessor = require('../services/fileProcessor.cjs');
 
-console.log('[Files Routes] File loaded at:', new Date().toISOString());
+const FILE_COLUMNS = 'id, name, size, type, path, uploaded_at, folder_id, processing_status, processing_error';
+
+const FILE_NOT_STORED_MESSAGE =
+  'The original of this file is no longer stored, so it cannot be downloaded. ' +
+  'Text that was extracted from it is still available to quizzes, flashcards and chat. ' +
+  'Upload the file again to keep a downloadable copy.';
+
+// PostgreSQL's "invalid input syntax" for an id that is not a valid id: there is no such row.
+const INVALID_ID = '22P02';
+
+// How long a repeated upload waits for the first one to finish before it is told to come back.
+const IDEMPOTENCY_WAIT_MS = 60_000;
+const IDEMPOTENCY_POLL_MS = 250;
+// A claim this old belongs to a request that died without answering; a repeat may take it over.
+const IDEMPOTENCY_STALE = "interval '15 minutes'";
+const IDEMPOTENCY_RETENTION = "interval '24 hours'";
+const IDEMPOTENCY_PURGE_EVERY_MS = 10 * 60 * 1000;
+
+function isUnavailable(error) {
+  return Boolean(error) && (error.status === 503 || error.code === 'SERVICE_UNAVAILABLE');
+}
+
+function sendNotFound(res) {
+  return res.status(404).json({ error: { message: 'File not found', code: 'FILE_NOT_FOUND' } });
+}
+
+/** Answer an unexpected failure: an outage is a retryable 503, a malformed id is a 404, the rest is a 500. */
+function sendFailure(res, error, message) {
+  if (res.headersSent) return undefined;
+  if (isUnavailable(error)) return sendStorageUnavailable(res);
+  if (error && error.code === INVALID_ID) return sendNotFound(res);
+  console.error(`[Files] ${message}:`, error);
+  return res.status(500).json({ error: { message } });
+}
+
+function toFileItem(row) {
+  const status = row.processing_status || 'completed';
+  return {
+    id: row.id,
+    name: row.name,
+    size: Number(row.size) || 0,
+    type: row.type,
+    uploadedAt: row.uploaded_at,
+    folder_id: row.folder_id || null,
+    processingStatus: status,
+    processingError: status === 'failed'
+      ? (row.processing_error || fileProcessor.noTextMessage(row.type))
+      : null,
+  };
+}
+
+async function findOwnedFile(fileId, userId) {
+  const { rows } = await query(
+    `SELECT ${FILE_COLUMNS} FROM files WHERE id = $1 AND user_id = $2`,
+    [fileId, userId],
+  );
+  return rows[0] || null;
+}
+
+async function ownsFolder(folderId, userId) {
+  try {
+    const { rows } = await query('SELECT 1 FROM folders WHERE id = $1 AND user_id = $2', [folderId, userId]);
+    return rows.length > 0;
+  } catch (error) {
+    if (error.code === INVALID_ID) return false;
+    throw error;
+  }
+}
+
+async function loadChunks(fileId) {
+  const { rows } = await query(
+    'SELECT id, chunk_index, content, metadata FROM file_chunks WHERE file_id = $1 ORDER BY chunk_index ASC',
+    [fileId],
+  );
+  // Rows written by older versions may still hold notices that were never file content.
+  return rows.filter((chunk) => !(chunk.metadata && chunk.metadata.type === 'error')
+    && !fileProcessor.isPlaceholderText(chunk.content));
+}
+
+/**
+ * Record the outcome of text extraction: the file's chunks are replaced by the
+ * extracted ones and its status set, in one transaction.
+ */
+async function saveExtraction(fileId, outcome) {
+  const chunks = outcome.chunks || [];
+  await withTransaction(async (client) => {
+    // Two requests extracting the same file must not interleave their chunk rows.
+    await client.query('SELECT id FROM files WHERE id = $1 FOR UPDATE', [fileId]);
+    await client.query('DELETE FROM file_chunks WHERE file_id = $1', [fileId]);
+    if (chunks.length > 0) {
+      await client.query(
+        `INSERT INTO file_chunks (file_id, chunk_index, content, metadata)
+         SELECT $1, t.chunk_index, t.content, t.metadata::jsonb
+         FROM unnest($2::int[], $3::text[], $4::text[]) AS t(chunk_index, content, metadata)`,
+        [
+          fileId,
+          chunks.map((_, index) => index),
+          chunks.map((chunk) => chunk.content),
+          // jsonb rejects the \u0000 escape just as text rejects the character.
+          chunks.map((chunk) => JSON.stringify(chunk.metadata || {}).replace(/\\u0000/g, '')),
+        ],
+      );
+    }
+    await client.query(
+      'UPDATE files SET processing_status = $2, processing_error = $3 WHERE id = $1',
+      [fileId, outcome.ok ? 'completed' : 'failed', outcome.ok ? null : outcome.error],
+    );
+  });
+}
+
+/**
+ * Extract a file's text again from its stored original.
+ * @returns {Promise<{ ok: boolean, error?: string, notStored?: boolean }>}
+ */
+async function reprocessFromOriginal(file) {
+  let buffer = null;
+  if (file.path) {
+    try {
+      buffer = await getStorage().get(file.path);
+    } catch (error) {
+      if (!(error instanceof StorageNotFoundError) && !(error instanceof InvalidStorageKeyError)) throw error;
+    }
+  }
+
+  if (!buffer) {
+    // Uploaded before originals were kept: whatever was extracted then is all
+    // there is, and it is left exactly as it is.
+    return { ok: false, error: fileProcessor.noTextMessage(file.type), notStored: true };
+  }
+
+  const outcome = await fileProcessor.extractForStorage(buffer, file.type, file.name, 'upload');
+  await saveExtraction(file.id, outcome);
+  return outcome;
+}
+
+// A storage key segment made from an uploaded file name: ASCII letters, digits,
+// dots, dashes and underscores only, short enough for any file system.
+function storageNameFor(originalName) {
+  let name = String(originalName || '')
+    .replace(/[^a-zA-Z0-9.-]/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_|_$/g, '')
+    .replace(/\.+$/, '');
+  if (name.length > 120) {
+    const extension = (name.match(/\.[a-zA-Z0-9]{1,10}$/) || [''])[0];
+    name = name.slice(0, 120 - extension.length).replace(/\.+$/, '') + extension;
+  }
+  return name || 'file';
+}
+
+let lastKeyTimestamp = 0;
+
+function storageKeyFor(userId, originalName) {
+  // Strictly increasing within this process, so two same-named files uploaded
+  // in the same millisecond still get different keys.
+  lastKeyTimestamp = Math.max(Date.now(), lastKeyTimestamp + 1);
+  return `${userId}/${lastKeyTimestamp}-${storageNameFor(originalName)}`;
+}
+
+function contentDisposition(name) {
+  // eslint-disable-next-line no-control-regex
+  const clean = String(name || 'file').replace(/[\u0000-\u001f\u007f]/g, '').replace(/[/\\]/g, '_').trim() || 'file';
+  const ascii = clean.replace(/[^\x20-\x7e]/g, '_').replace(/["\\%]/g, '_');
+  const encoded = encodeURIComponent(clean).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encoded}`;
+}
+
+/* ------------------------------------------------------------ idempotency */
+
+let lastIdempotencyPurge = 0;
+
+function purgeOldIdempotencyKeys() {
+  const now = Date.now();
+  if (now - lastIdempotencyPurge < IDEMPOTENCY_PURGE_EVERY_MS) return;
+  lastIdempotencyPurge = now;
+  query(`DELETE FROM upload_idempotency_keys WHERE created_at < now() - ${IDEMPOTENCY_RETENTION}`)
+    .catch((error) => console.warn('[Files/Upload] Could not purge old idempotency keys:', error.message));
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Claim (userId, key) for this request, or find out what an earlier request
+ * with the same key did.
+ * @returns {Promise<{ claimed: true } | { replay: { status: number, body: object } } | { busy: true }>}
+ */
+async function claimIdempotencyKey(userId, key, waitMs) {
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const inserted = await query(
+      `INSERT INTO upload_idempotency_keys (user_id, idempotency_key)
+       VALUES ($1, $2)
+       ON CONFLICT (user_id, idempotency_key) DO NOTHING
+       RETURNING 1`,
+      [userId, key],
+    );
+    if (inserted.rowCount > 0) return { claimed: true };
+
+    const { rows } = await query(
+      `SELECT status, response_status, response_body
+       FROM upload_idempotency_keys
+       WHERE user_id = $1 AND idempotency_key = $2`,
+      [userId, key],
+    );
+    const existing = rows[0];
+    if (existing && existing.status === 'completed') {
+      return { replay: { status: existing.response_status || 200, body: existing.response_body } };
+    }
+    if (existing) {
+      const takenOver = await query(
+        `UPDATE upload_idempotency_keys
+         SET created_at = now()
+         WHERE user_id = $1 AND idempotency_key = $2
+           AND status = 'in_progress' AND created_at < now() - ${IDEMPOTENCY_STALE}`,
+        [userId, key],
+      );
+      if (takenOver.rowCount > 0) return { claimed: true };
+      if (Date.now() >= deadline) return { busy: true };
+      await sleep(IDEMPOTENCY_POLL_MS);
+    }
+    // No row: the first request failed and released the key. Go round and claim it.
+  }
+}
+
+/**
+ * `Idempotency-Key` on POST /upload. The first request with a key runs
+ * normally and its successful response is stored under (user, key); a repeat
+ * gets that response back and stores nothing. A repeat that arrives while the
+ * first is still running waits for it. A failed attempt releases the key, so
+ * retrying after an error really retries.
+ */
+function createIdempotentUpload({ waitMs = IDEMPOTENCY_WAIT_MS } = {}) {
+  return function idempotentUpload(req, res, next) {
+    const header = req.get('Idempotency-Key');
+    if (header === undefined) return next();
+
+    const key = header.trim();
+    if (!key || key.length > 200 || !/^[\x21-\x7e]+$/.test(key)) {
+      return res.status(400).json({
+        error: {
+          message: 'Idempotency-Key must be 1 to 200 printable characters without spaces',
+          code: 'INVALID_IDEMPOTENCY_KEY',
+        },
+      });
+    }
+
+    const userId = req.userId;
+    purgeOldIdempotencyKeys();
+
+    claimIdempotencyKey(userId, key, waitMs).then((outcome) => {
+      if (outcome.replay) {
+        res.set('Idempotency-Replayed', 'true');
+        return res.status(outcome.replay.status).json(outcome.replay.body);
+      }
+      if (outcome.busy) {
+        // Clients treat 5xx as "try again later", which is exactly what is wanted:
+        // by then the first request has answered and its response is replayed.
+        res.set('Retry-After', '5');
+        return res.status(503).json({
+          error: {
+            message: 'This upload is still being processed. Please try again in a moment.',
+            code: 'UPLOAD_IN_PROGRESS',
+            retryable: true,
+          },
+        });
+      }
+
+      // This request owns the key. Settle it when the answer is known, before the
+      // answer goes out: a repeat sent the moment the client has its response
+      // must already find the stored one.
+      const send = res.json.bind(res);
+      let settled = false;
+      res.json = (body) => {
+        if (settled) return send(body);
+        settled = true;
+        const succeeded = res.statusCode >= 200 && res.statusCode < 300;
+        const settle = succeeded
+          ? query(
+            `UPDATE upload_idempotency_keys
+             SET status = 'completed', response_status = $3, response_body = $4::jsonb, completed_at = now()
+             WHERE user_id = $1 AND idempotency_key = $2`,
+            [userId, key, res.statusCode, JSON.stringify(body)],
+          )
+          : query(
+            `DELETE FROM upload_idempotency_keys
+             WHERE user_id = $1 AND idempotency_key = $2 AND status = 'in_progress'`,
+            [userId, key],
+          );
+        settle
+          .catch((error) => console.error('[Files/Upload] Could not settle idempotency key:', error.message))
+          .finally(() => send(body));
+        return res;
+      };
+      return next();
+    }).catch((error) => sendFailure(res, error, 'Failed to start upload'));
+
+    return undefined;
+  };
+}
+
+/* ------------------------------------------------------------------ router */
 
 // Export a function that takes upload middleware
-export default function createFilesRouter(dynamicUpload) {
+export default function createFilesRouter(dynamicUpload, options = {}) {
   const router = express.Router();
-  
-  // Auth middleware is already applied at the server level before this router
-  // router.use(authMiddleware); // Removed to prevent overriding req.userId
+  const idempotentUpload = createIdempotentUpload({ waitMs: options.idempotencyWaitMs });
 
-  // Debug middleware to log all responses
-  router.use((req, res, next) => {
-  const originalJson = res.json;
-  res.json = function(data) {
-    console.log('[Files] Response being sent:', {
-      url: req.url,
-      statusCode: res.statusCode,
-      dataKeys: data ? Object.keys(data) : 'null',
-      dataPreview: data ? JSON.stringify(data).substring(0, 100) : 'null'
-    });
-    originalJson.call(this, data);
-  };
-  next();
-});
+  // Building the storage here means a wrong STORAGE_DRIVER / S3_* setting stops
+  // the server at start-up, with the variable named, instead of failing the
+  // first upload.
+  getStorage();
 
-  // Get user files - MOVED OUTSIDE module.exports
+  // Auth middleware is already applied at the server level before this router;
+  // every handler below reads and writes only rows of req.userId.
+
+  // Get user files
   router.get('/list', async (req, res) => {
-  try {
-    console.log('[Files] Fetching files for user:', req.userId);
-    console.log('[Files] Has req.user?', !!req.user);
-    console.log('[Files] Type of req.user:', typeof req.user);
-    
     try {
-    console.log('[Files] Inside try block');
-    const supabase = getSupabase();
-    console.log('[Files] Got supabase client');
-    
-    // Fetch files from database
-    console.log('[Files] Executing query...');
-    const { data: files, error } = await supabase
-      .from('files')
-      .select('id, name, size, type, uploaded_at, folder_id')
-      .eq('user_id', req.userId)
-      .order('uploaded_at', { ascending: false });
-    
-    console.log(`[Files] Query completed. Error:`, error);
-    console.log(`[Files] Query result: ${files?.length || 0} files found for user ${req.userId}`);
-    
-    if (error) {
-      console.error('Error fetching files:', error);
-      return res.json({ files: [] });
-    }
-    
-    // Log first few files for debugging
-    if (files && files.length > 0) {
-      console.log('[Files] Sample files:', files.slice(0, 3).map(f => ({
-        id: f.id,
-        name: f.name,
-        user_id: f.user_id
-      })));
-    }
-    
-    // Transform files to match frontend expectations
-    const transformedFiles = files.map(file => ({
-      id: file.id,
-      name: file.name,
-      size: file.size,
-      type: file.type,
-      uploadedAt: file.uploaded_at,
-      folder_id: file.folder_id || null
-    }));
-    
-    console.log(`[Files] Returning ${transformedFiles.length} files`);
-    console.log('[Files] Response structure:', {
-      files: transformedFiles.length,
-      firstFile: transformedFiles[0] ? {
-        id: transformedFiles[0].id,
-        name: transformedFiles[0].name,
-        hasSize: transformedFiles[0].size !== undefined,
-        hasType: transformedFiles[0].type !== undefined
-      } : null
-    });
-    
-    const responseData = { files: transformedFiles };
-    console.log('[Files] Sending response:', JSON.stringify(responseData).substring(0, 200) + '...');
-    res.json(responseData);
+      const { rows } = await query(
+        `SELECT ${FILE_COLUMNS} FROM files WHERE user_id = $1 ORDER BY uploaded_at DESC`,
+        [req.userId],
+      );
+      res.json({ files: rows.map(toFileItem) });
     } catch (error) {
-      console.error('Files list inner error:', error);
-      res.status(500).json({ error: { message: 'Internal server error' } });
+      sendFailure(res, error, 'Failed to list files');
     }
-  } catch (outerError) {
-    console.error('[Files] OUTER ERROR:', outerError);
-    console.error('[Files] Stack:', outerError.stack);
-    res.status(500).json({ error: { message: 'Critical error in files list' } });
-  }
-});
+  });
 
-  // Get file size limit configuration
+  // The upload size limit that is actually enforced (see middleware/dynamicUpload.js)
   router.get('/size-limit', async (req, res) => {
-  try {
-    const supabase = getSupabase();
-    
-    // Try to get from app_settings first
-    const { data, error } = await supabase
-      .rpc('get_app_setting', { p_key: 'file_size_limit' })
-      .single();
-    
-    let config;
-    if (!error && data) {
-      config = data;
-    } else {
-      // Fallback to default
-      config = { limit_mb: 10, max_allowed_mb: 50 };
-    }
-    
-    res.json({ 
-      limitMB: config.limit_mb,
-      maxAllowedMB: config.max_allowed_mb,
-      limitBytes: config.limit_mb * 1024 * 1024
-    });
-  } catch (error) {
-    console.error('Error fetching file size limit:', error);
-    // Return default values on error
-    res.json({ 
-      limitMB: 10,
+    const limitBytes = await getFileSizeLimit();
+    res.json({
+      limitMB: Math.round(limitBytes / (1024 * 1024)),
+      limitBytes,
       maxAllowedMB: 50,
-      limitBytes: 10 * 1024 * 1024
+      allowedTypes: ALLOWED_UPLOAD_MIMES,
     });
-  }
-});
+  });
 
-// Create single file upload middleware for image analysis
-const dynamicSingleImageUpload = createDynamicSingleUpload('image');
+  // Create single file upload middleware for image analysis
+  const dynamicSingleImageUpload = createDynamicSingleUpload('image');
+
   // Upload files - with rate limiting and secure validation
-  router.post('/upload', rateLimitUploads, checkSubscriptionLimit('file_upload'), dynamicUpload, validateUpload, async (req, res) => {
-    console.log('[Files/Upload] === File Upload Request ===');
-    console.log('[Files/Upload] Endpoint: POST /api/files/upload');
-    console.log('[Files/Upload] User:', req.userId);
-    console.log('[Files/Upload] Files count:', req.files?.length || 0);
-    console.log('[Files/Upload] Files:', req.files?.map(f => ({
-      originalname: f.originalname,
-      mimetype: f.mimetype,
-      size: f.size,
-      encoding: f.encoding
-    })));
-    console.log('[Files/Upload] Body:', req.body);
-    console.log('[Files/Upload] Timestamp:', new Date().toISOString());
-    
+  router.post('/upload', idempotentUpload, rateLimitUploads, checkSubscriptionLimit('file_upload'), dynamicUpload, validateUpload, async (req, res) => {
+    // Everything this request has stored so far, so an outage part-way through
+    // can be undone and the client can simply send the request again.
+    const created = [];
+    let storage;
+
     try {
-      const supabase = getSupabase();
-      
+      const db = getDb();
+      storage = getStorage();
+
       if (!req.files || req.files.length === 0) {
         return res.status(400).json({ error: { message: 'No files uploaded' } });
       }
-      
+
       const userId = req.userId;
-      const folderId = req.body.folderId || null;
-      
-      
+      // Form fields are strings: clients without a folder send nothing, "" or "null".
+      const rawFolderId = String(req.body?.folderId ?? '').trim();
+      const folderId = rawFolderId && rawFolderId !== 'null' && rawFolderId !== 'undefined' ? rawFolderId : null;
+
       // Validate file types before processing
       const unsupportedFiles = [];
       for (const file of req.files) {
@@ -189,7 +396,7 @@ const dynamicSingleImageUpload = createDynamicSingleUpload('image');
           });
         }
       }
-      
+
       if (unsupportedFiles.length > 0) {
         return res.status(400).json({
           error: {
@@ -199,11 +406,15 @@ const dynamicSingleImageUpload = createDynamicSingleUpload('image');
         });
       }
 
+      if (folderId && !(await ownsFolder(folderId, userId))) {
+        return res.status(400).json({ error: { message: 'Folder not found', code: 'FOLDER_NOT_FOUND' } });
+      }
+
       // Check file storage limit (total files, not daily)
       const currentFileCount = await getTotalFileCount(userId);
       const allLimits = await getSubscriptionLimits();
       // Get user tier from profile
-      const { data: tierData } = await supabase
+      const { data: tierData } = await db
         .from('profiles')
         .select('subscription_tier, subscription_end_date')
         .eq('id', userId)
@@ -228,724 +439,163 @@ const dynamicSingleImageUpload = createDynamicSingleUpload('image');
         });
       }
 
-      // User profile should already exist due to syncUserToSupabase middleware
-      
       const uploadedFiles = [];
       const failedFiles = [];
-      
+      let serverFault = false;
+
       for (const file of req.files) {
-        try {
-          console.log(`Processing file: ${file.originalname}, size: ${file.size}, type: ${file.mimetype}`);
-
-          // Convert HEIC/HEIF to JPEG before processing
-          if (file.mimetype === 'image/heic' || file.mimetype === 'image/heif') {
-            try {
-              const sharp = (await import('sharp')).default;
-              file.buffer = await sharp(file.buffer).jpeg({ quality: 85 }).toBuffer();
-              file.mimetype = 'image/jpeg';
-              file.originalname = file.originalname.replace(/\.(heic|heif)$/i, '.jpg');
-              console.log(`[Files/Upload] Converted HEIC/HEIF to JPEG: ${file.originalname}`);
-            } catch (convErr) {
-              console.error('[Files/Upload] HEIC conversion failed:', convErr);
-              failedFiles.push({ name: file.originalname, error: 'Could not convert HEIC image. Please export as JPEG.' });
-              continue;
-            }
-          }
-
-          // Generate unique filename with sanitization
-          const timestamp = Date.now();
-          // Sanitize filename: remove special characters, replace spaces with underscores
-          const sanitizedName = file.originalname
-            .replace(/[^a-zA-Z0-9.-]/g, '_') // Replace special chars with underscore
-            .replace(/_+/g, '_') // Replace multiple underscores with single
-            .replace(/^_|_$/g, ''); // Remove leading/trailing underscores
-          const uniqueName = `${timestamp}-${sanitizedName}`;
-          const filePath = `${userId}/${uniqueName}`;
-          
-          // Upload to Supabase Storage
-          const { data: uploadData, error: uploadError } = await supabase.storage
-            .from('user-files')
-            .upload(filePath, file.buffer, {
-              contentType: file.mimetype,
-              upsert: false
-            });
-          
-          if (uploadError) {
-            console.error('Storage upload error:', uploadError);
-            console.error('Failed file path:', filePath);
-            console.error('Original filename:', file.originalname);
-            console.error('Sanitized filename:', uniqueName);
-            
-            // If RLS policy error, try to save file metadata directly to database
-            if (uploadError.message && uploadError.message.includes('row-level security policy')) {
-              console.log('RLS policy error detected, saving file metadata to database only');
-              
-              // Save file metadata to database without storage
-              const { data: fileRecord, error: dbError } = await supabase
-                .from('files')
-                .insert([{
-                  user_id: userId,
-                  name: file.originalname,
-                  size: file.size,
-                  type: file.mimetype,
-                  path: null, // No storage path since upload failed
-                  folder_id: folderId
-                }])
-                .select('id, name, size, type, uploaded_at')
-                .single();
-              
-              if (!dbError && fileRecord) {
-                // Process file content for chunks from buffer
-                try {
-                  const processed = await fileProcessor.processFileIntelligent(file.buffer, file.mimetype, file.originalname, 'upload', false);
-                  
-                  if (processed.chunks && processed.chunks.length > 0) {
-                    // Save chunks to database
-                    const chunksToSave = processed.chunks.map((chunk, index) => ({
-                      file_id: fileRecord.id,
-                      chunk_index: index,
-                      content: chunk.content,
-                      metadata: chunk.metadata
-                    }));
-                    
-                    const { error: chunkError } = await supabase
-                      .from('file_chunks')
-                      .insert(chunksToSave);
-                    
-                    if (chunkError) {
-                      console.error('Error saving chunks:', chunkError);
-                    }
-                  }
-                  
-                  uploadedFiles.push({
-                    id: fileRecord.id,
-                    name: fileRecord.name,
-                    size: fileRecord.size,
-                    type: fileRecord.type,
-                    uploadedAt: fileRecord.uploaded_at
-                  });
-                  
-                  continue; // Skip the rest and process next file
-                } catch (processError) {
-                  console.error('File processing error:', processError);
-                }
-              }
-            }
-            
-            // Provide more user-friendly error messages
-            let errorMessage = 'Failed to upload file';
-            if (uploadError.message) {
-              if (uploadError.message.includes('row-level security')) {
-                errorMessage = 'Permission denied. Please ensure you are logged in correctly.';
-              } else if (uploadError.message.includes('payload too large')) {
-                errorMessage = 'File is too large. Maximum file size is 50MB.';
-              } else if (uploadError.message.includes('quota')) {
-                errorMessage = 'Storage quota exceeded. Please delete some files to free up space.';
-              } else {
-                errorMessage = uploadError.message;
-              }
-            }
-            
-            failedFiles.push({
-              name: file.originalname,
-              error: errorMessage
-            });
-            // Continue with next file
-            continue;
-          }
-          
-          console.log('File uploaded to storage:', filePath);
-          
-          // Save file metadata to database
-          const { data: fileRecord, error: dbError } = await supabase
-            .from('files')
-            .insert([{
-              user_id: userId,
-              name: file.originalname,
-              size: file.size,
-              type: file.mimetype,
-              path: filePath,
-              folder_id: folderId
-            }])
-            .select('id, name, size, type, uploaded_at')
-            .single();
-          
-          if (dbError) {
-            console.error('Database insert error:', dbError);
-            failedFiles.push({
-              name: file.originalname,
-              error: dbError.message || 'Failed to save to database'
-            });
-            // Try to delete the uploaded file
-            await supabase.storage
-              .from('user-files')
-              .remove([filePath]);
-            continue;
-          }
-          
-          // Process file content for chunks
-          let processingSuccessful = false;
+        // Convert HEIC/HEIF to JPEG before processing
+        if (file.mimetype === 'image/heic' || file.mimetype === 'image/heif') {
           try {
-            console.log(`[Files] Processing file content: ${file.originalname}, type: ${file.mimetype}`);
-            const processed = await fileProcessor.processFileIntelligent(file.buffer, file.mimetype, file.originalname, 'upload', false);
-            
-            console.log(`[Files] File processed, chunks: ${processed.chunks?.length || 0}`);
-            
-            if (processed.chunks && processed.chunks.length > 0) {
-              // Save chunks to database
-              const chunksToSave = processed.chunks.map((chunk, index) => ({
-                file_id: fileRecord.id,
-                chunk_index: index,
-                content: chunk.content,
-                metadata: chunk.metadata
-              }));
-              
-              console.log(`[Files] Saving ${chunksToSave.length} chunks for file ${fileRecord.id}`);
-              
-              const { error: chunkError } = await supabase
-                .from('file_chunks')
-                .insert(chunksToSave);
-              
-              if (chunkError) {
-                console.error('Error saving chunks:', chunkError);
-                console.error('Chunk save details:', { file_id: fileRecord.id, chunk_count: chunksToSave.length });
-              } else {
-                processingSuccessful = true;
-                console.log(`[Files] Successfully saved ${chunksToSave.length} chunks`);
-                
-                // Skip status update - files table doesn't have status column
-                // and it's not needed since we track processing by presence of chunks
-                console.log(`[Files] File processing completed for ${fileRecord.id}`);
-                
-                // Delete original file from storage to save space
-                console.log(`[Files] Deleting original file from storage: ${filePath}`);
-                await supabase.storage
-                  .from('user-files')
-                  .remove([filePath]);
-              }
-            }
-          } catch (processError) {
-            console.error('File processing error:', processError);
-            // Note: File was uploaded but processing failed
-            processingSuccessful = false;
+            const sharp = (await import('sharp')).default;
+            file.buffer = await sharp(file.buffer).jpeg({ quality: 85 }).toBuffer();
+            file.size = file.buffer.length;
+            file.mimetype = 'image/jpeg';
+            file.originalname = file.originalname.replace(/\.(heic|heif)$/i, '.jpg');
+          } catch (convErr) {
+            console.error('[Files/Upload] HEIC conversion failed:', convErr.message);
+            failedFiles.push({ name: file.originalname, error: 'Could not convert HEIC image. Please export as JPEG.' });
+            continue;
           }
-          
-          uploadedFiles.push({
-            id: fileRecord.id,
-            name: fileRecord.name,
-            size: fileRecord.size,
-            type: fileRecord.type,
-            uploadedAt: fileRecord.uploaded_at,
-            processingStatus: processingSuccessful ? 'completed' : 'uploaded_only',
-            processingNote: !processingSuccessful ? 'Text extraction not available for this file type' : undefined
-          });
-          
+        }
+
+        let entry = null;
+        try {
+          // The original is stored first and stays stored: downloading the file
+          // and extracting its text again both need it.
+          const key = storageKeyFor(userId, file.originalname);
+          await storage.put(key, file.buffer, { contentType: file.mimetype });
+          entry = { key, id: null };
+          created.push(entry);
+
+          const { rows } = await query(
+            `INSERT INTO files (user_id, name, size, type, path, folder_id, processing_status)
+             VALUES ($1, $2, $3, $4, $5, $6, 'processing')
+             RETURNING ${FILE_COLUMNS}`,
+            [userId, file.originalname, file.size, file.mimetype, key, folderId],
+          );
+          const fileRecord = rows[0];
+          entry.id = fileRecord.id;
+
+          // A file nothing can be read from is still the user's file: it is kept
+          // and listed, marked as failed with the reason, and never given
+          // stand-in text.
+          const outcome = await fileProcessor.extractForStorage(file.buffer, file.mimetype, file.originalname, 'upload');
+          try {
+            await saveExtraction(fileRecord.id, outcome);
+          } catch (saveError) {
+            if (isUnavailable(saveError)) throw saveError;
+            console.error('[Files/Upload] Could not save extracted text:', saveError);
+            outcome.ok = false;
+            outcome.error = 'The extracted text could not be saved. Try processing the file again.';
+            await query(
+              "UPDATE files SET processing_status = 'failed', processing_error = $2 WHERE id = $1",
+              [fileRecord.id, outcome.error],
+            );
+          }
+
+          uploadedFiles.push(toFileItem({
+            ...fileRecord,
+            processing_status: outcome.ok ? 'completed' : 'failed',
+            processing_error: outcome.ok ? null : outcome.error,
+          }));
         } catch (error) {
+          if (isUnavailable(error)) throw error;
           console.error('[Files/Upload] Error processing individual file:', {
             filename: file.originalname,
             mimetype: file.mimetype,
             size: file.size,
             error: error.message,
-            stack: error.stack,
-            timestamp: new Date().toISOString()
           });
-          failedFiles.push({
-            originalname: file.originalname,
-            error: error.message
-          });
+          // Drop whatever part of this one file made it into the store.
+          if (entry) {
+            created.splice(created.indexOf(entry), 1);
+            await discardCreated(storage, [entry]);
+          }
+          serverFault = true;
+          failedFiles.push({ name: file.originalname, error: 'The file could not be saved. Please try again.' });
         }
       }
-      
+
       if (uploadedFiles.length === 0) {
-        return res.status(500).json({ 
-          error: { 
+        return res.status(serverFault ? 500 : 422).json({
+          error: {
             message: 'Failed to upload any files',
             details: failedFiles
-          } 
+          }
         });
       }
-      
+
       const response = {
         message: `Successfully uploaded ${uploadedFiles.length} file${uploadedFiles.length > 1 ? 's' : ''}`,
         files: uploadedFiles
       };
-      
+
       if (failedFiles.length > 0) {
         response.warnings = failedFiles;
         response.message += ` (${failedFiles.length} failed)`;
       }
-      
+
       // Track file upload activity
-      if (uploadedFiles.length > 0) {
-        try {
-          const statsModule = await import('./stats.routes.js');
-          
-          // Track each uploaded file as a separate activity
-          for (const file of uploadedFiles) {
-            await statsModule.trackUserActivity(supabase, userId, {
-              sessionType: 'file_upload',
-              contentId: file.id,
-              contentTitle: file.name,
-              startTime: new Date().toISOString(),
-              endTime: new Date().toISOString(),
-              questionsAnswered: 1, // Each file upload counts as 1 activity
-              metadata: {
-                fileId: file.id,
-                fileName: file.name,
-                fileSize: file.size,
-                fileType: file.type,
-                folderId: folderId,
-                storagePath: file.storage_path,
-                status: file.status
-              }
-            });
-          }
-          
-          console.log(`[Files/Upload] Activity tracked for ${uploadedFiles.length} file(s)`);
-        } catch (trackingError) {
-          console.error('[Files/Upload] Error tracking file upload activity:', trackingError);
-          // Don't fail the request if tracking fails
-        }
-      }
-      
-      res.json(response);
-    } catch (error) {
-      console.error('[Files/Upload] Upload error:', {
-        error: error.message,
-        stack: error.stack,
-        userId: req.userId,
-        filesCount: req.files?.length || 0,
-        timestamp: new Date().toISOString()
-      });
-      res.status(500).json({ error: { message: 'Internal server error' } });
-    }
-  });
+      try {
+        const statsModule = await import('./stats.routes.js');
 
-  // Test endpoint
-  router.get('/test', (req, res) => {
-    console.log('[Files Test] User ID:', req.userId);
-    res.json({ 
-      test: true, 
-      userId: req.userId,
-      timestamp: new Date().toISOString()
-    });
-  });
-
-  // Process file content
-  router.get('/:fileId/process', async (req, res) => {
-    const { fileId } = req.params;
-    console.log('Processing file:', fileId);
-    
-    try {
-      const supabase = getSupabase();
-      
-      // Get file info from database
-      const { data: file, error: fetchError } = await supabase
-        .from('files')
-        .select('id, name, type, path')
-        .eq('id', fileId)
-        .eq('user_id', req.userId)
-        .single();
-
-      if (fetchError || !file) {
-        return res.status(404).json({ error: { message: 'File not found' } });
-      }
-
-      // Check if we already have processed chunks
-      // Use service role to bypass RLS if available
-      const serviceSupabase = getServiceSupabase();
-      const dbClient = serviceSupabase || supabase;
-
-      const { data: existingChunks, error: chunksError } = await dbClient
-        .from('file_chunks')
-        .select('id, content, chunk_index, metadata')
-        .eq('file_id', fileId)
-        .order('chunk_index', { ascending: true });
-      
-      if (!chunksError && existingChunks && existingChunks.length > 0) {
-        // Always return existing chunks - don't reprocess files that already have chunks
-        console.log(`File has ${existingChunks.length} existing chunks`);
-        
-        // Update file status to processed if not already
-        if (file.status !== 'processed' && file.status !== 'already_processed') {
-          await supabase
-            .from('files')
-            .update({ status: 'processed' })
-            .eq('id', fileId);
-        }
-        
-        // Return existing chunks
-        return res.json({
-          fileId: file.id,
-          fileName: file.name,
-          chunks: existingChunks.map(c => ({
-            id: c.id,
-            content: c.content,
-            metadata: c.metadata
-          })),
-          totalChunks: existingChunks.length,
-          status: 'processed'
-        });
-      }
-      
-      // Download file from storage
-      if (file.path) {
-        try {
-          const { data: fileData, error: downloadError } = await supabase.storage
-            .from('user-files')
-            .download(file.path);
-          
-          if (downloadError) {
-            console.error('Download error:', downloadError);
-            // Return mock data for now
-            const mockContent = `This is a sample content for ${file.name}. In production, this would contain the actual file content.`;
-            const mockChunks = [{
-              id: 'chunk_0',
-              content: mockContent,
-              metadata: { fileName: file.name, chunkIndex: 0 }
-            }];
-            
-            return res.json({
+        // Track each uploaded file as a separate activity
+        for (const file of uploadedFiles) {
+          await statsModule.trackUserActivity(db, userId, {
+            sessionType: 'file_upload',
+            contentId: file.id,
+            contentTitle: file.name,
+            startTime: new Date().toISOString(),
+            endTime: new Date().toISOString(),
+            questionsAnswered: 1, // Each file upload counts as 1 activity
+            metadata: {
               fileId: file.id,
               fileName: file.name,
-              chunks: mockChunks,
-              totalChunks: 1,
-              totalCharacters: mockContent.length
-            });
-          }
-          
-          // Convert blob to buffer
-          const buffer = Buffer.from(await fileData.arrayBuffer());
-          
-          // Process the file
-          const processed = await fileProcessor.processFile(buffer, file.type, file.name);
-          
-          // Save chunks to database
-          const chunksToSave = processed.chunks.map((chunk, index) => ({
-            file_id: fileId,
-            chunk_index: index,
-            content: chunk.content,
-            metadata: chunk.metadata
-          }));
-          
-          const { error: saveError } = await supabase
-            .from('file_chunks')
-            .insert(chunksToSave);
-          
-          if (saveError) {
-            console.error('Save chunks error:', saveError);
-          }
-          
-          // Update file status to processed
-          await supabase
-            .from('files')
-            .update({ status: 'processed' })
-            .eq('id', fileId);
-          
-          return res.json({
-            fileId: file.id,
-            fileName: file.name,
-            chunks: processed.chunks,
-            totalChunks: processed.totalChunks,
-            totalCharacters: processed.totalCharacters,
-            status: 'processed'
-          });
-        } catch (processingError) {
-          console.error('File processing error:', processingError);
-          // Return mock data as fallback
-          const mockContent = `Sample educational content from ${file.name}:\n\nChapter 1: Introduction\nThis document covers important concepts that will help you in your studies.\n\nKey Points:\n- Understanding fundamentals is crucial\n- Practice makes perfect\n- Always ask questions when in doubt`;
-          
-          const mockChunks = [{
-            id: 'chunk_0',
-            content: mockContent,
-            metadata: { fileName: file.name, chunkIndex: 0 }
-          }];
-          
-          return res.json({
-            fileId: file.id,
-            fileName: file.name,
-            chunks: mockChunks,
-            totalChunks: 1,
-            totalCharacters: mockContent.length
+              fileSize: file.size,
+              fileType: file.type,
+              folderId: folderId,
+              processingStatus: file.processingStatus
+            }
           });
         }
-      } else {
-        // For files without storage path, return mock data
-        const mockContent = `Sample content from ${file.name}:\n\nThis is educational material that can help you learn.\n\nTopics covered:\n- Basic concepts\n- Advanced techniques\n- Practice exercises`;
-        
-        return res.json({
-          fileId: file.id,
-          fileName: file.name,
-          chunks: [{
-            id: 'chunk_0',
-            content: mockContent,
-            metadata: { fileName: file.name, chunkIndex: 0 }
-          }],
-          totalChunks: 1,
-          totalCharacters: mockContent.length
-        });
+      } catch (trackingError) {
+        console.error('[Files/Upload] Error tracking file upload activity:', trackingError.message);
+        // Don't fail the request if tracking fails
       }
+
+      res.json(response);
     } catch (error) {
-      console.error('File processing error:', error);
-      res.status(500).json({ error: { message: 'Failed to process file' } });
+      if (isUnavailable(error) && storage) {
+        // Nothing of a request that ends in "try again" may stay behind, or the
+        // retry would store everything a second time.
+        await discardCreated(storage, created);
+      }
+      sendFailure(res, error, 'Failed to upload files');
     }
   });
 
-  // Rename file
-  router.patch('/:fileId/rename', async (req, res) => {
-    const { fileId } = req.params;
-    const { name } = req.body;
-    console.log('Renaming file:', fileId, 'new name:', name);
-    
-    try {
-      // Validate name
-      if (!name || !name.trim()) {
-        return res.status(400).json({ error: { message: 'File name is required' } });
-      }
-      
-      const newName = name.trim();
-      
-      // Validate name length
-      if (newName.length > 255) {
-        return res.status(400).json({ error: { message: 'File name too long (max 255 characters)' } });
-      }
-      
-      const supabase = getSupabase();
-      
-      // Update file name
-      const { data: file, error } = await supabase
-        .from('files')
-        .update({ name: newName })
-        .eq('id', fileId)
-        .eq('user_id', req.userId)
-        .select('id, name, size, type, uploaded_at, folder_id')
-        .single();
-      
-      if (error) {
-        console.error('Error renaming file:', error);
-        return res.status(500).json({ error: { message: 'Failed to rename file' } });
-      }
-      
-      if (!file) {
-        return res.status(404).json({ error: { message: 'File not found' } });
-      }
-      
-      res.json({ 
-        file: {
-          id: file.id,
-          name: file.name,
-          type: file.type,
-          size: file.size,
-          uploadedAt: file.created_at,
-        },
-        message: 'File renamed successfully' 
-      });
-    } catch (error) {
-      console.error('Rename file error:', error);
-      res.status(500).json({ error: { message: 'Internal server error' } });
-    }
-  });
-
-  // Update file
-  router.patch('/:fileId', async (req, res) => {
-    const { fileId } = req.params;
-    const { folder_id } = req.body;
-    console.log('Updating file:', fileId, 'folder_id:', folder_id);
-    
-    try {
-      const supabase = getSupabase();
-      
-      // Update file
-      const { data: file, error } = await supabase
-        .from('files')
-        .update({ folder_id: folder_id })
-        .eq('id', fileId)
-        .eq('user_id', req.userId)
-        .select('id, name, size, type, uploaded_at, folder_id')
-        .single();
-      
-      if (error) {
-        console.error('Error updating file:', error);
-        return res.status(500).json({ error: { message: 'Failed to update file' } });
-      }
-      
-      res.json({ file, message: 'File updated successfully' });
-    } catch (error) {
-      console.error('Update file error:', error);
-      res.status(500).json({ error: { message: 'Internal server error' } });
-    }
-  });
-
-  // Delete file
-  router.delete('/:fileId', async (req, res) => {
-    const { fileId } = req.params;
-    console.log('Deleting file:', fileId);
-    
-    try {
-      const supabase = getSupabase();
-      
-      // Get file info first
-      const { data: file, error: fetchError } = await supabase
-        .from('files')
-        .select('id, path')
-        .eq('id', fileId)
-        .eq('user_id', req.userId)
-        .single();
-
-      if (fetchError || !file) {
-        return res.status(404).json({ error: { message: 'File not found' } });
-      }
-
-      // Count chunks that will be deleted (for logging)
-      const { count: chunkCount } = await supabase
-        .from('file_chunks')
-        .select('*', { count: 'exact', head: true })
-        .eq('file_id', fileId);
-      
-      console.log(`File ${fileId} has ${chunkCount || 0} chunks that will be deleted`);
-      
-      // Try to delete from storage
-      if (file.path) {
-        const { error: storageError } = await supabase.storage
-          .from('user-files')
-          .remove([file.path]);
-        
-        if (storageError) {
-          console.error('Storage deletion error:', storageError);
-        }
-      }
-      
-      // Delete from database
-      const { error: deleteError } = await supabase
-        .from('files')
-        .delete()
-        .eq('id', fileId)
-        .eq('user_id', req.userId);
-      
-      if (deleteError) {
-        console.error('Database deletion error:', deleteError);
-        return res.status(500).json({ error: { message: 'Failed to delete file' } });
-      }
-      
-      console.log(`Successfully deleted file ${fileId} and ${chunkCount || 0} chunks`);
-      res.json({ 
-        message: 'File deleted successfully',
-        deletedChunks: chunkCount || 0
-      });
-    } catch (error) {
-      console.error('Delete file error:', error);
-      res.status(500).json({ error: { message: 'Internal server error' } });
-    }
-  });
-
-  // Legacy endpoint for compatibility
-  router.get('/', (_, res) => {
-    console.log('Fetching files list (legacy)');
-    
-    // Return mock files
-    res.json({
-      files: [
-        {
-          id: '1',
-          name: 'Mathematics Notes.pdf',
-          size: 1024000,
-          type: 'application/pdf',
-          created_at: new Date(Date.now() - 86400000).toISOString(),
-        },
-        {
-          id: '2',
-          name: 'Physics Chapter 5.docx',
-          size: 512000,
-          type: 'application/docx',
-          created_at: new Date(Date.now() - 172800000).toISOString(),
-        },
-      ]
-    });
-  });
-
-  // Debug endpoint to check file chunks
-  router.get('/:fileId/debug-chunks', async (req, res) => {
-    const { fileId } = req.params;
-    console.log('[Debug] Checking chunks for file:', fileId);
-    
-    try {
-      const supabase = getSupabase();
-      const serviceSupabase = getServiceSupabase();
-      
-      // Get file info
-      const { data: file, error: fileError } = await supabase
-        .from('files')
-        .select('*')
-        .eq('id', fileId)
-        .single();
-      
-      console.log('[Debug] File info:', file);
-      
-      // Try regular supabase
-      const { data: chunks1, error: error1 } = await supabase
-        .from('file_chunks')
-        .select('*')
-        .eq('file_id', fileId);
-      
-      console.log('[Debug] Regular supabase chunks:', chunks1?.length || 0, 'error:', error1);
-      
-      // Try service supabase if available
-      let chunks2 = null;
-      let error2 = null;
-      if (serviceSupabase) {
-        const result = await serviceSupabase
-          .from('file_chunks')
-          .select('*')
-          .eq('file_id', fileId);
-        chunks2 = result.data;
-        error2 = result.error;
-        console.log('[Debug] Service supabase chunks:', chunks2?.length || 0, 'error:', error2);
-      }
-      
-      res.json({
-        file,
-        regularChunks: {
-          count: chunks1?.length || 0,
-          error: error1,
-          sample: chunks1?.[0]
-        },
-        serviceChunks: {
-          count: chunks2?.length || 0,
-          error: error2,
-          sample: chunks2?.[0]
-        }
-      });
-    } catch (error) {
-      console.error('[Debug] Error:', error);
-      res.status(500).json({ error: { message: 'Debug error', details: error.message } });
-    }
-  });
-
-  // NEW ENDPOINT: Advanced Image Analysis for Testing
-  router.post('/analyze-image', dynamicSingleImageUpload, async (req, res) => {
-    console.log('Advanced image analysis request');
-    
+  // Advanced image analysis: reads one image and returns what was recognised. Stores nothing.
+  router.post('/analyze-image', rateLimitUploads, dynamicSingleImageUpload, validateUpload, async (req, res) => {
     try {
       if (!req.file) {
         return res.status(400).json({ error: { message: 'No image file provided' } });
       }
 
       const file = req.file;
-      
+
       // Validate file type
       if (!file.mimetype.startsWith('image/')) {
         return res.status(400).json({ error: { message: 'File must be an image' } });
       }
 
-      console.log(`[ImageAnalysis] Processing ${file.originalname} (${file.size} bytes)`);
-      
       // Use the advanced image processor directly
       const { default: advancedImageProcessor } = await import('../services/advancedImageProcessor.cjs');
       const result = await advancedImageProcessor.processEducationalImage(file.buffer, file.originalname);
-      
+
       // Also get basic file processing for comparison
       const basicResult = await fileProcessor.processFileIntelligent(file.buffer, file.mimetype, file.originalname, 'upload', false);
-      
+
       // Return comprehensive analysis
       res.json({
         success: true,
@@ -968,60 +618,236 @@ const dynamicSingleImageUpload = createDynamicSingleUpload('image');
           confidence: result.metadata.confidence
         }
       });
-      
     } catch (error) {
       console.error('Advanced image analysis error:', error);
-      res.status(500).json({ 
-        error: { 
-          message: 'Image analysis failed',
-          details: error.message 
-        } 
-      });
+      res.status(500).json({ error: { message: 'Image analysis failed' } });
     }
   });
 
-  // Get file size limit endpoint for mobile app
-  router.get('/size-limit', requireAuth, async (req, res) => {
+  // One file's details
+  router.get('/:fileId', async (req, res) => {
     try {
-      const supabase = getSupabase();
-      
-      // Try to get settings from database
-      const { data: settings, error } = await supabase
-        .from('app_settings')
-        .select('value')
-        .eq('key', 'file_size_limits')
-        .single();
-      
-      let fileSizeSettings;
-      
-      if (error || !settings) {
-        // Use defaults if no settings in database
-        fileSizeSettings = {
-          maxFileSize: 10485760, // 10MB default
-          allowedTypes: ['application/pdf', 'text/plain', 'text/csv', 'image/jpeg', 'image/png'],
-          maxFilesPerUser: 100,
-          storageQuotaPerUser: 104857600 // 100MB default
-        };
-      } else {
-        fileSizeSettings = settings.value;
+      const file = await findOwnedFile(req.params.fileId, req.userId);
+      if (!file) return sendNotFound(res);
+      res.json({ file: toFileItem(file) });
+    } catch (error) {
+      sendFailure(res, error, 'Failed to load file');
+    }
+  });
+
+  // The file's extracted text, as chunks
+  router.get('/:fileId/process', async (req, res) => {
+    try {
+      const file = await findOwnedFile(req.params.fileId, req.userId);
+      if (!file) return sendNotFound(res);
+
+      let chunks = await loadChunks(file.id);
+      let failure = file.processing_status === 'failed' ? file.processing_error : null;
+
+      // No text yet and not known to be unreadable (an upload that was cut
+      // short, a row from an older version): extract from the stored original now.
+      if (fileProcessor.usableTextLength(chunks) === 0 && file.processing_status !== 'failed') {
+        const outcome = await reprocessFromOriginal(file);
+        if (outcome.ok) {
+          chunks = await loadChunks(file.id);
+        } else {
+          failure = outcome.error;
+          if (outcome.notStored) {
+            // No text and no original to read it from: that is final.
+            await query(
+              "UPDATE files SET processing_status = 'failed', processing_error = $2 WHERE id = $1",
+              [file.id, failure],
+            );
+          }
+        }
       }
-      
-      // Return in format expected by mobile app
+
+      if (fileProcessor.usableTextLength(chunks) === 0) {
+        return res.status(422).json({
+          error: {
+            code: 'FILE_TEXT_UNAVAILABLE',
+            message: failure || fileProcessor.noTextMessage(file.type),
+            fileId: file.id,
+            fileName: file.name,
+          }
+        });
+      }
+
       res.json({
-        limitMB: Math.round(fileSizeSettings.maxFileSize / 1048576),
-        limitBytes: fileSizeSettings.maxFileSize,
-        allowedTypes: fileSizeSettings.allowedTypes
+        fileId: file.id,
+        fileName: file.name,
+        chunks: chunks.map((chunk) => ({
+          id: chunk.id,
+          content: chunk.content,
+          metadata: chunk.metadata
+        })),
+        totalChunks: chunks.length,
+        totalCharacters: chunks.reduce((total, chunk) => total + chunk.content.length, 0),
+        status: 'processed'
       });
     } catch (error) {
-      console.error('[Files] Error fetching size limit:', error);
-      // Return default on error
-      res.json({
-        limitMB: 10,
-        limitBytes: 10485760,
-        allowedTypes: ['application/pdf', 'text/plain', 'text/csv', 'image/jpeg', 'image/png']
+      sendFailure(res, error, 'Failed to process file');
+    }
+  });
+
+  // Extract the file's text again from the stored original
+  router.post('/:fileId/reprocess', rateLimitUploads, async (req, res) => {
+    try {
+      const file = await findOwnedFile(req.params.fileId, req.userId);
+      if (!file) return sendNotFound(res);
+
+      const outcome = await reprocessFromOriginal(file);
+      if (outcome.notStored) {
+        return res.status(404).json({ error: { code: 'FILE_NOT_STORED', message: FILE_NOT_STORED_MESSAGE } });
+      }
+
+      const updated = await findOwnedFile(file.id, req.userId);
+      if (!updated) return sendNotFound(res);
+      res.json({ file: toFileItem(updated) });
+    } catch (error) {
+      sendFailure(res, error, 'Failed to process file');
+    }
+  });
+
+  // Download the original
+  router.get('/:fileId/download', async (req, res) => {
+    try {
+      const file = await findOwnedFile(req.params.fileId, req.userId);
+      if (!file) return sendNotFound(res);
+
+      let buffer = null;
+      if (file.path) {
+        try {
+          buffer = await getStorage().get(file.path);
+        } catch (error) {
+          if (!(error instanceof StorageNotFoundError) && !(error instanceof InvalidStorageKeyError)) throw error;
+        }
+      }
+      if (!buffer) {
+        return res.status(404).json({ error: { code: 'FILE_NOT_STORED', message: FILE_NOT_STORED_MESSAGE } });
+      }
+
+      // The bytes are whatever the user uploaded. Always a download, never
+      // rendered in the API's origin, and only ever labelled as a type uploads accept.
+      res.set({
+        'Content-Type': ALLOWED_UPLOAD_MIMES.includes(file.type) ? file.type : 'application/octet-stream',
+        'Content-Length': String(buffer.length),
+        'Content-Disposition': contentDisposition(file.name),
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'private, no-store',
       });
+      res.end(buffer);
+    } catch (error) {
+      sendFailure(res, error, 'Failed to download file');
+    }
+  });
+
+  // Rename file
+  router.patch('/:fileId/rename', async (req, res) => {
+    try {
+      const { name } = req.body || {};
+
+      // Validate name
+      if (typeof name !== 'string' || !name.trim()) {
+        return res.status(400).json({ error: { message: 'File name is required' } });
+      }
+
+      const newName = name.trim();
+
+      // Validate name length
+      if (newName.length > 255) {
+        return res.status(400).json({ error: { message: 'File name too long (max 255 characters)' } });
+      }
+
+      const { rows } = await query(
+        `UPDATE files SET name = $3 WHERE id = $1 AND user_id = $2 RETURNING ${FILE_COLUMNS}`,
+        [req.params.fileId, req.userId, newName],
+      );
+      if (rows.length === 0) return sendNotFound(res);
+
+      res.json({ file: toFileItem(rows[0]), message: 'File renamed successfully' });
+    } catch (error) {
+      sendFailure(res, error, 'Failed to rename file');
+    }
+  });
+
+  // Update file (move to a folder, or out of one with folder_id: null)
+  router.patch('/:fileId', async (req, res) => {
+    try {
+      const folderId = (req.body || {}).folder_id ?? null;
+
+      if (folderId !== null && !(await ownsFolder(folderId, req.userId))) {
+        return res.status(400).json({ error: { message: 'Folder not found', code: 'FOLDER_NOT_FOUND' } });
+      }
+
+      const { rows } = await query(
+        `UPDATE files SET folder_id = $3 WHERE id = $1 AND user_id = $2 RETURNING ${FILE_COLUMNS}`,
+        [req.params.fileId, req.userId, folderId],
+      );
+      if (rows.length === 0) return sendNotFound(res);
+
+      res.json({
+        file: { ...toFileItem(rows[0]), uploaded_at: rows[0].uploaded_at },
+        message: 'File updated successfully'
+      });
+    } catch (error) {
+      sendFailure(res, error, 'Failed to update file');
+    }
+  });
+
+  // Delete file
+  router.delete('/:fileId', async (req, res) => {
+    try {
+      const file = await findOwnedFile(req.params.fileId, req.userId);
+      if (!file) return sendNotFound(res);
+
+      // Object first, then the row: if the store cannot be reached the row
+      // stays, so the delete can be repeated and nothing is orphaned. A key
+      // with no object behind it (older uploads) is simply nothing to remove.
+      if (file.path) {
+        await getStorage().delete([file.path]);
+      }
+
+      const deletedChunks = await deleteFileRows(file.id, req.userId);
+
+      res.json({
+        message: 'File deleted successfully',
+        deletedChunks
+      });
+    } catch (error) {
+      sendFailure(res, error, 'Failed to delete file');
     }
   });
 
   return router;
+}
+
+async function deleteFileRows(fileId, userId) {
+  return withTransaction(async (client) => {
+    const chunks = await client.query('DELETE FROM file_chunks WHERE file_id = $1', [fileId]);
+    await client.query('DELETE FROM files WHERE id = $1 AND user_id = $2', [fileId, userId]);
+    return chunks.rowCount || 0;
+  });
+}
+
+// Best-effort removal of files a request stored before it had to give up.
+async function discardCreated(storage, created) {
+  for (const entry of created) {
+    if (entry.id) {
+      try {
+        await withTransaction(async (client) => {
+          await client.query('DELETE FROM file_chunks WHERE file_id = $1', [entry.id]);
+          await client.query('DELETE FROM files WHERE id = $1', [entry.id]);
+        });
+      } catch (error) {
+        console.error(`[Files/Upload] Could not remove file row ${entry.id} after a failed upload:`, error.message);
+        continue; // keep the object while its row exists
+      }
+    }
+    try {
+      await storage.delete([entry.key]);
+    } catch (error) {
+      console.error(`[Files/Upload] Could not remove stored object ${entry.key} after a failed upload:`, error.message);
+    }
+  }
 }

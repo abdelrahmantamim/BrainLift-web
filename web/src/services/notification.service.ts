@@ -22,16 +22,29 @@ class NotificationService {
 
   constructor() {
     if (this.isSupported) {
-      this.registerServiceWorker();
+      void this.registerServiceWorker();
     }
   }
 
-  private async registerServiceWorker() {
+  /**
+   * Finds the app's service worker. It is registered once, in
+   * src/pwa/register.tsx; this class only waits for it. `ready` never settles
+   * when no worker is registered (as under `vite dev`), hence the time limit.
+   */
+  private async registerServiceWorker(waitMs = 10000) {
+    if (this.swRegistration) return;
     try {
-      this.swRegistration = await navigator.serviceWorker.register('/sw.js');
-      console.log('Service Worker registered:', this.swRegistration);
+      const existing = await navigator.serviceWorker.getRegistration();
+      if (existing?.active) {
+        this.swRegistration = existing;
+        return;
+      }
+      this.swRegistration = await Promise.race([
+        navigator.serviceWorker.ready,
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), waitMs)),
+      ]);
     } catch (error) {
-      console.error('Failed to register service worker:', error);
+      console.error('Service worker is not available for notifications:', error);
     }
   }
 
@@ -79,7 +92,7 @@ class NotificationService {
 
   private async subscribeToNotifications() {
     if (!this.swRegistration) {
-      await this.init();
+      await this.registerServiceWorker();
     }
 
     if (!this.swRegistration) {
@@ -127,6 +140,7 @@ class NotificationService {
   }
 
   async unsubscribe() {
+    if (this.isSupported && !this.swRegistration) await this.registerServiceWorker(0);
     if (!this.swRegistration) return;
 
     try {
@@ -153,6 +167,7 @@ class NotificationService {
   }
 
   async isSubscribed(): Promise<boolean> {
+    if (this.isSupported && !this.swRegistration) await this.registerServiceWorker(0);
     if (!this.swRegistration) return false;
     
     try {
@@ -185,15 +200,11 @@ class NotificationService {
 
   // Get notification history from server
   async getNotificationHistory(page = 1, limit = 20) {
-    try {
-      const { data } = await axios.get('/notifications/history', {
-        params: { page, limit },
-      });
-      return data;
-    } catch (error) {
-      console.error('Failed to fetch notification history:', error);
-      throw error;
-    }
+    // Failures go to the caller, which knows whether this one matters.
+    const { data } = await axios.get('/notifications/history', {
+      params: { page, limit },
+    });
+    return data;
   }
 
   // Mark notification as read

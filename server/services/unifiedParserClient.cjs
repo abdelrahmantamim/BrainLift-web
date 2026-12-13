@@ -60,16 +60,21 @@ class UnifiedParserClient {
   }
   
   async checkHealth() {
+    // Not configured: there is nothing to ask, and no reason to log a failure per file.
+    if (!this.baseURL) return null;
     try {
-      const response = await this.client.get('/health');
+      const response = await this.client.get('/health', { timeout: 5000 });
       return response.data;
     } catch (error) {
-      logger.error('Health check failed:', error);
+      logger.error('Health check failed:', error.message);
       return null;
     }
   }
   
   async parseFile(buffer, fileName, mimeType, options = {}) {
+    if (!this.baseURL) {
+      throw new Error('Parser service is not configured (UNIFIED_PARSER_URL)');
+    }
     try {
       // Create form data
       const formData = new FormData();

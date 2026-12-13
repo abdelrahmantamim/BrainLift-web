@@ -11,7 +11,7 @@ import {
 
 const navItems = [
   { path: '/dashboard', label: 'Home', icon: Home },
-  { path: '/chat', label: 'Chat', icon: MessageSquare },
+  { path: '/chat', label: 'Tutor', icon: MessageSquare },
   { path: '/files', label: 'Files', icon: FolderOpen },
   { path: '/flashcards', label: 'Cards', icon: BookOpen },
   { path: '/quizzes', label: 'Quiz', icon: BrainCircuit },
@@ -21,7 +21,7 @@ export const BottomNav: React.FC = () => {
   const location = useLocation();
 
   return (
-    <nav className="fixed bottom-0 left-0 right-0 bg-pg-surface border-t-3 border-pg-navy z-50 safe-area-pb">
+    <nav aria-label="Main" className="fixed bottom-0 left-0 right-0 bg-pg-surface border-t-3 border-pg-navy z-50 safe-area-pb">
       <ul className="flex items-center justify-around h-16">
         {navItems.map((item) => {
           const Icon = item.icon;
@@ -31,6 +31,7 @@ export const BottomNav: React.FC = () => {
             <li key={item.path} className="flex-1">
               <Link
                 to={item.path}
+                aria-current={isActive ? 'page' : undefined}
                 className={cn(
                   "flex flex-col items-center justify-center gap-1 py-2 transition-all duration-200",
                   isActive

@@ -53,7 +53,13 @@ export const NotificationBell: React.FC = () => {
         setUnreadCount(data.unreadCount);
       }
     } catch (error) {
-      console.error('Failed to load notifications:', error);
+      // A background refresh. No connection, a session that has ended and a
+      // plan without web access are each handled where the student sees them;
+      // only a failure nobody expects is worth a line in the console.
+      const status = (error as { response?: { status?: number } } | null)?.response?.status;
+      if (status !== undefined && status !== 401 && status !== 402) {
+        console.error(`Failed to load notifications (HTTP ${status})`);
+      }
     } finally {
       setLoading(false);
     }

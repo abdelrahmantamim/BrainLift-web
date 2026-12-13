@@ -1,7 +1,10 @@
+import { useEffect } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { fileService } from '@/services/file.service';
 import type { UploadedFile } from '@/types/file.types';
 import toast from 'react-hot-toast';
+import { onUploadComplete } from '@/sync';
+import { invalidateCache } from '@/utils/limits';
 
 export const useFiles = (folderId?: string) => {
   const queryClient = useQueryClient();
@@ -18,21 +21,18 @@ export const useFiles = (folderId?: string) => {
     queryFn: fileService.getFolders,
   });
 
-  // Upload file
-  const uploadFileMutation = useMutation({
-    mutationFn: ({ file, folderId, onProgress }: {
-      file: File;
-      folderId?: string;
-      onProgress?: (progress: number) => void;
-    }) => fileService.uploadFile(file, folderId, onProgress),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['files'] });
-      toast.success('File uploaded successfully');
-    },
-    onError: () => {
-      toast.error('Failed to upload file');
-    },
-  });
+  // Uploads go through the device's queue (`sync.uploads`); each file that
+  // reaches the server — from this tab or another — refreshes the list.
+  useEffect(
+    () =>
+      onUploadComplete(() => {
+        // The upload counted against the plan's allowance.
+        invalidateCache();
+        queryClient.invalidateQueries({ queryKey: ['files'] });
+        queryClient.invalidateQueries({ queryKey: ['folders'] });
+      }),
+    [queryClient],
+  );
 
   // Delete file
   const deleteFileMutation = useMutation({
@@ -106,12 +106,10 @@ export const useFiles = (folderId?: string) => {
     files,
     folders,
     isLoading: filesLoading || foldersLoading,
-    uploadFile: uploadFileMutation.mutate,
     deleteFile: deleteFileMutation.mutate,
     downloadFile,
     createFolder: createFolderMutation.mutate,
     deleteFolder: deleteFolderMutation.mutate,
     renameFile: renameFileMutation.mutate,
-    isUploading: uploadFileMutation.isPending,
   };
 };

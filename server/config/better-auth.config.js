@@ -1,144 +1,82 @@
+import crypto from 'node:crypto';
 import { betterAuth } from 'better-auth';
-import { Pool } from 'pg';
 import dotenv from 'dotenv';
+import { connect, query } from '../db/index.js';
 import logger from '../utils/serverLogger.js';
+import { hashPassword, verifyPassword } from '../utils/passwordHash.js';
+import { configuredApiUrl, getWebAppUrl } from '../services/oauth/urls.js';
 
-// Load environment variables
 dotenv.config();
 
-logger.info('BetterAuthConfig', 'Starting initialization...');
+// Better Auth is handed something that looks like a pg Pool but resolves the
+// process-wide pool on every use. It therefore never opens connections of its
+// own, and keeps working when the pool is replaced (tests, reconnects).
+const sharedPool = {
+  connect: () => connect(),
+  query: (text, params) => query(text, params),
+  end: async () => {},
+  on() { return sharedPool; },
+};
 
-// Create PostgreSQL pool
-logger.info('BetterAuthConfig', `Database URL: ${process.env.DATABASE_URL ? 'Set' : 'Not set'}`);
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false,
-});
-logger.info('BetterAuthConfig', 'PostgreSQL pool created');
-
-logger.info('BetterAuthConfig', 'Creating Better Auth instance...');
-
-// Export Better Auth configuration
 export const auth = betterAuth({
-  // Database configuration - Better Auth accepts pg Pool directly
-  database: pool,
-  
-  // Base URL for callbacks  
-  baseURL: process.env.BASE_URL || process.env.SERVER_URL || 'https://api.getbrainlift.app',
-  
-  // Base path for auth routes
+  database: sharedPool,
+
+  baseURL: configuredApiUrl() || 'https://api.getbrainlift.app',
   basePath: '/api/auth',
-  
-  // Secret for signing tokens
   secret: process.env.BETTER_AUTH_SECRET || process.env.JWT_SECRET,
-  
-  // Session configuration
+
   session: {
-    expiresIn: 30 * 24 * 60 * 60, // 30 days in seconds
-    updateAge: 24 * 60 * 60, // Update session if older than 24 hours
-    cookieName: 'better-auth.session_token',
-    // Enable bearer token support for mobile apps
-    fetchOptions: {
-      onRequest: (request) => {
-        // Support Bearer token in Authorization header
-        const authHeader = request.headers.get('Authorization');
-        if (authHeader?.startsWith('Bearer ')) {
-          const token = authHeader.substring(7);
-          // Set cookie header for Better Auth to process
-          request.headers.set('Cookie', `better-auth.session_token=${token}`);
-        }
-      },
-    },
+    expiresIn: 30 * 24 * 60 * 60, // seconds
+    updateAge: 24 * 60 * 60,
   },
-  
-  // Email configuration
+
   emailAndPassword: {
     enabled: true,
-    requireEmailVerification: false, // Set to true in production
-    sendResetPassword: async ({ user, url }) => {
-      logger.info('BetterAuth', `Password reset requested for: ${user.email}`);
-      logger.info('BetterAuth', `Reset URL from Better Auth: ${url}`);
-      
-      // Extract token from the URL
-      const urlObj = new URL(url);
-      const token = urlObj.pathname.split('/').pop();
-      
-      // Construct the proper reset URL for the web app
-      const webAppUrl = process.env.WEB_APP_URL || 'https://brain-lift-website.vercel.app';
-      const finalResetUrl = `${webAppUrl}/auth/reset-password?token=${token}`;
-      
-      logger.info('BetterAuth', `Final reset URL: ${finalResetUrl}`);
-      
-      // Use existing email service
+    // Addresses are not confirmed by email. The consequence — a password
+    // account does not prove ownership of its address — is handled when a
+    // verified Google/Apple identity is linked (services/oauth/accounts.js).
+    requireEmailVerification: false,
+    minPasswordLength: 8,
+    maxPasswordLength: 128,
+    // A reset is how an account is recovered, so it ends every existing session.
+    revokeSessionsOnPasswordReset: true,
+    password: {
+      hash: hashPassword,
+      // Accepts native hashes plus the legacy formats still in the database.
+      verify: verifyPassword,
+    },
+    sendResetPassword: async ({ user, url, token }) => {
+      const resetToken = token || new URL(url).pathname.split('/').pop();
       const { sendPasswordResetEmail } = await import('../services/email.service.js');
-      await sendPasswordResetEmail(user.email, finalResetUrl);
+      await sendPasswordResetEmail(user.email, `${getWebAppUrl()}/auth/reset-password?token=${resetToken}`);
+      logger.info('BetterAuth', 'Password reset email sent');
     },
   },
-  
-  // Social providers (configure as needed)
-  socialProviders: {
-    google: process.env.GOOGLE_CLIENT_ID ? {
-      clientId: process.env.GOOGLE_CLIENT_ID,
-      clientSecret: process.env.GOOGLE_CLIENT_SECRET,
-    } : undefined,
-    
-    apple: process.env.APPLE_CLIENT_ID ? {
-      clientId: process.env.APPLE_CLIENT_ID,
-      teamId: process.env.APPLE_TEAM_ID,
-      keyId: process.env.APPLE_KEY_ID,
-      privateKey: process.env.APPLE_PRIVATE_KEY,
-      redirectURI: process.env.APPLE_REDIRECT_URI || 'https://getbrainlift.app/api/auth/callback/apple',
-    } : undefined,
-    
-    facebook: process.env.FACEBOOK_CLIENT_ID ? {
-      clientId: process.env.FACEBOOK_CLIENT_ID,
-      clientSecret: process.env.FACEBOOK_CLIENT_SECRET,
-    } : undefined,
-  },
-  
-  // User configuration
+
   user: {
     additionalFields: {
+      // Privileged: only ever changed directly in the database. `input: false`
+      // makes Better Auth ignore or reject it in any request body.
       role: {
         type: 'string',
         defaultValue: 'user',
+        input: false,
       },
       metadata: {
         type: 'json',
         defaultValue: {},
+        input: false,
       },
     },
   },
-  
-  // Advanced features
+
   advanced: {
-    // Enable two-factor authentication
-    twoFactor: {
-      issuer: 'BrainLift',
-    },
-    
-    // Device management
-    deviceManagement: {
-      enabled: true,
-    },
-    
-    // Rate limiting
-    rateLimit: {
-      enabled: true,
-      window: 15 * 60 * 1000, // 15 minutes
-      max: 100, // max requests per window
+    database: {
+      // The user id is the one id used everywhere (profiles, study data), and
+      // those columns are uuid. A function, not the 'uuid' preset: on
+      // PostgreSQL the preset leaves id generation to a column default, and
+      // these id columns are plain text without one.
+      generateId: () => crypto.randomUUID(),
     },
   },
-  
-  // Temporarily disable hooks until we figure out the correct format
-  // hooks: {},
 });
-
-logger.info('BetterAuthConfig', 'Better Auth instance created successfully');
-
-// Log available auth endpoints
-if (auth.api) {
-  logger.info('BetterAuthConfig', 'Available endpoints:', Object.keys(auth.api));
-}
-
-logger.info('BetterAuthConfig', 'Export complete');

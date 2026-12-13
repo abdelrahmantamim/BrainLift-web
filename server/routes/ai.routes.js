@@ -6,11 +6,12 @@ import { generateFlashcards } from '../services/ai/flashcardService.js';
 import { generateEmbedding, generateEmbeddings } from '../services/ai/embeddingService.js';
 import { renderChart, createThumbnail } from '../services/chartRenderingService.js';
 import { rateLimitAPI } from '../middleware/apiAuth.middleware.js';
+import { requireAiConfigured } from '../config/aiAvailability.js';
 
 const router = express.Router();
 
 // Chat completion endpoint
-router.post('/chat/complete', rateLimitAPI(50, 60000), async (req, res) => {
+router.post('/chat/complete', requireAiConfigured, rateLimitAPI(50, 60000), async (req, res) => {
   try {
     const { messages, context, model, temperature, maxTokens } = req.body;
     
@@ -41,7 +42,7 @@ router.post('/chat/complete', rateLimitAPI(50, 60000), async (req, res) => {
 });
 
 // Quiz generation endpoint
-router.post('/quiz/generate', rateLimitAPI(20, 60000), async (req, res) => {
+router.post('/quiz/generate', requireAiConfigured, rateLimitAPI(20, 60000), async (req, res) => {
   try {
     const { 
       topic, 
@@ -80,7 +81,7 @@ router.post('/quiz/generate', rateLimitAPI(20, 60000), async (req, res) => {
 });
 
 // Flashcard generation endpoint
-router.post('/flashcards/generate', rateLimitAPI(20, 60000), async (req, res) => {
+router.post('/flashcards/generate', requireAiConfigured, rateLimitAPI(20, 60000), async (req, res) => {
   try {
     const { 
       content, 
@@ -117,7 +118,7 @@ router.post('/flashcards/generate', rateLimitAPI(20, 60000), async (req, res) =>
 });
 
 // Embedding generation endpoint
-router.post('/embedding', rateLimitAPI(100, 60000), async (req, res) => {
+router.post('/embedding', requireAiConfigured, rateLimitAPI(100, 60000), async (req, res) => {
   try {
     const { text, texts } = req.body;
     

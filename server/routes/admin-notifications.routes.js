@@ -1,6 +1,6 @@
 import express from 'express';
 import { requireAdminAuth } from '../middleware/adminAuth.middleware.js';
-import { getSupabase } from '../config/services.config.js';
+import { getDb } from '../config/services.config.js';
 import { sendPushNotification } from '../services/pushNotificationWrapper.js';
 
 const router = express.Router();
@@ -8,13 +8,13 @@ const router = express.Router();
 // Get all notifications with pagination
 router.get('/', requireAdminAuth, async (req, res) => {
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     const { page = 1, limit = 20, status = '', userId = '' } = req.query;
     
     const offset = (parseInt(page) - 1) * parseInt(limit);
     
     // Build query
-    let query = supabase
+    let query = db
       .from('notifications')
       .select('*', { count: 'exact' });
     
@@ -38,7 +38,7 @@ router.get('/', requireAdminAuth, async (req, res) => {
     
     // Get user details for notifications
     const userIds = [...new Set(notifications.map(n => n.user_id))];
-    const { data: users } = await supabase
+    const { data: users } = await db
       .from('profiles')
       .select('id, email, name')
       .in('id', userIds);
@@ -81,14 +81,14 @@ router.post('/send', requireAdminAuth, async (req, res) => {
       });
     }
     
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Determine target users based on segment
     let targetUsers = [];
     
     if (segment === 'specific' && userEmails.length > 0) {
       // Get users by email
-      const { data: users, error } = await supabase
+      const { data: users, error } = await db
         .from('profiles')
         .select('id, email, push_token')
         .in('email', userEmails)
@@ -101,7 +101,7 @@ router.post('/send', requireAdminAuth, async (req, res) => {
       const sevenDaysAgo = new Date();
       sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
       
-      const { data: users, error } = await supabase
+      const { data: users, error } = await db
         .from('profiles')
         .select('id, email, push_token')
         .gte('last_seen', sevenDaysAgo.toISOString())
@@ -114,7 +114,7 @@ router.post('/send', requireAdminAuth, async (req, res) => {
       const sevenDaysAgo = new Date();
       sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
       
-      const { data: users, error } = await supabase
+      const { data: users, error } = await db
         .from('profiles')
         .select('id, email, push_token')
         .lt('last_seen', sevenDaysAgo.toISOString())
@@ -124,7 +124,7 @@ router.post('/send', requireAdminAuth, async (req, res) => {
       targetUsers = users || [];
     } else {
       // Get all users with push tokens
-      const { data: users, error } = await supabase
+      const { data: users, error } = await db
         .from('profiles')
         .select('id, email, push_token')
         .not('push_token', 'is', null);
@@ -138,7 +138,7 @@ router.post('/send', requireAdminAuth, async (req, res) => {
       let usersWithoutTokens = 0;
       
       if (segment === 'specific' && userEmails.length > 0) {
-        const { data: allUsers } = await supabase
+        const { data: allUsers } = await db
           .from('profiles')
           .select('id')
           .in('email', userEmails);
@@ -165,7 +165,7 @@ router.post('/send', requireAdminAuth, async (req, res) => {
         status: 'pending'
       }));
       
-      const { error: scheduleError } = await supabase
+      const { error: scheduleError } = await db
         .from('scheduled_notifications')
         .insert(scheduledNotifications);
         
@@ -190,7 +190,7 @@ router.post('/send', requireAdminAuth, async (req, res) => {
           );
           
           // Save to database
-          await supabase
+          await db
             .from('notifications')
             .insert({
               user_id: user.id,
@@ -257,10 +257,10 @@ router.post('/send-bulk', requireAdminAuth, async (req, res) => {
       });
     }
     
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Get users with push tokens
-    const { data: users, error: userError } = await supabase
+    const { data: users, error: userError } = await db
       .from('profiles')
       .select('id, email, push_token')
       .in('id', userIds)
@@ -284,7 +284,7 @@ router.post('/send-bulk', requireAdminAuth, async (req, res) => {
           );
           
           // Save to database
-          await supabase
+          await db
             .from('notifications')
             .insert({
               user_id: user.id,
@@ -344,10 +344,10 @@ router.post('/broadcast', requireAdminAuth, async (req, res) => {
       });
     }
     
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Build query based on filters
-    let query = supabase
+    let query = db
       .from('profiles')
       .select('id, email, push_token')
       .not('push_token', 'is', null);
@@ -390,7 +390,7 @@ router.post('/broadcast', requireAdminAuth, async (req, res) => {
           data
         );
         
-        await supabase
+        await db
           .from('notifications')
           .insert({
             user_id: user.id,
@@ -417,7 +417,7 @@ router.post('/broadcast', requireAdminAuth, async (req, res) => {
 // Get notification statistics
 router.get('/stats', requireAdminAuth, async (req, res) => {
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Get total users and users with push tokens
     const [
@@ -425,9 +425,9 @@ router.get('/stats', requireAdminAuth, async (req, res) => {
       { count: usersWithTokens },
       { data: recentNotifications }
     ] = await Promise.all([
-      supabase.from('profiles').select('*', { count: 'exact', head: true }),
-      supabase.from('profiles').select('*', { count: 'exact', head: true }).not('push_token', 'is', null),
-      supabase.from('notifications')
+      db.from('profiles').select('*', { count: 'exact', head: true }),
+      db.from('profiles').select('*', { count: 'exact', head: true }).not('push_token', 'is', null),
+      db.from('notifications')
         .select('status, created_at')
         .gte('created_at', new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString())
     ]);
@@ -477,9 +477,9 @@ router.get('/stats', requireAdminAuth, async (req, res) => {
 router.delete('/:notificationId', requireAdminAuth, async (req, res) => {
   try {
     const { notificationId } = req.params;
-    const supabase = getSupabase();
+    const db = getDb();
     
-    const { error } = await supabase
+    const { error } = await db
       .from('notifications')
       .delete()
       .eq('id', notificationId);
@@ -501,9 +501,9 @@ router.delete('/:notificationId', requireAdminAuth, async (req, res) => {
 // Get notification templates
 router.get('/templates', requireAdminAuth, async (req, res) => {
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     
-    const { data: templates, error } = await supabase
+    const { data: templates, error } = await db
       .from('notification_templates')
       .select('*')
       .order('created_at', { ascending: false });
@@ -528,9 +528,9 @@ router.get('/templates', requireAdminAuth, async (req, res) => {
 // Get scheduled notifications
 router.get('/scheduled', requireAdminAuth, async (req, res) => {
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     
-    const { data: scheduled, error } = await supabase
+    const { data: scheduled, error } = await db
       .from('scheduled_notifications')
       .select('*')
       .order('scheduled_for', { ascending: true });
@@ -563,9 +563,9 @@ router.post('/templates', requireAdminAuth, async (req, res) => {
       });
     }
     
-    const supabase = getSupabase();
+    const db = getDb();
     
-    const { data: template, error } = await supabase
+    const { data: template, error } = await db
       .from('notification_templates')
       .insert({
         name,
@@ -602,9 +602,9 @@ router.put('/templates/:templateId', requireAdminAuth, async (req, res) => {
       });
     }
     
-    const supabase = getSupabase();
+    const db = getDb();
     
-    const { data: template, error } = await supabase
+    const { data: template, error } = await db
       .from('notification_templates')
       .update({
         name,
@@ -635,9 +635,9 @@ router.put('/templates/:templateId', requireAdminAuth, async (req, res) => {
 router.delete('/templates/:templateId', requireAdminAuth, async (req, res) => {
   try {
     const { templateId } = req.params;
-    const supabase = getSupabase();
+    const db = getDb();
     
-    const { error } = await supabase
+    const { error } = await db
       .from('notification_templates')
       .delete()
       .eq('id', templateId);
@@ -660,9 +660,9 @@ router.delete('/templates/:templateId', requireAdminAuth, async (req, res) => {
 router.post('/scheduled/:notificationId/cancel', requireAdminAuth, async (req, res) => {
   try {
     const { notificationId } = req.params;
-    const supabase = getSupabase();
+    const db = getDb();
     
-    const { data, error } = await supabase
+    const { data, error } = await db
       .from('scheduled_notifications')
       .update({
         status: 'cancelled',

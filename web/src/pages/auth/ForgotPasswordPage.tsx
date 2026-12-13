@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { Mail, ChevronLeft, CheckCircle, Loader2 } from 'lucide-react';
 import { authService } from '@/services/auth.service';
 import toast from 'react-hot-toast';
+import { describeApiError } from '@/lib/apiErrors';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
@@ -33,8 +34,7 @@ export const ForgotPasswordPage: React.FC = () => {
       await authService.forgotPassword(data.email);
       setIsSuccess(true);
     } catch (error: unknown) {
-      const errorData = error as { response?: { data?: { message?: string } } };
-      toast.error(errorData.response?.data?.message || 'Failed to send reset email');
+      toast.error(describeApiError(error));
     } finally {
       setIsLoading(false);
     }
@@ -43,7 +43,7 @@ export const ForgotPasswordPage: React.FC = () => {
   if (isSuccess) {
     return (
       <AuthLayout>
-        <div className="glass-auth p-8">
+        <div className="glass-auth p-5 sm:p-8">
           <div className="flex flex-col items-center mb-8">
             <div className="w-16 h-16 rounded-full bg-green-500 border-3 border-pg-navy flex items-center justify-center mb-4">
               <CheckCircle className="w-10 h-10 text-white" />
@@ -75,7 +75,7 @@ export const ForgotPasswordPage: React.FC = () => {
 
   return (
     <AuthLayout>
-      <div className="glass-auth p-8">
+      <div className="glass-auth p-5 sm:p-8">
         <div className="text-center mb-8">
           <h1 className="font-heading text-3xl text-pg-navy mb-2">Reset Password</h1>
           <p className="text-pg-text-secondary">We'll send you reset instructions</p>

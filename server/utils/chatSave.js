@@ -3,9 +3,9 @@
 // forget insert that fails would silently lose the exchange. This retries with
 // exponential backoff and, on persistent failure, logs enough context to recover.
 
-export async function saveChatMessagesWithRetry(supabase, rows, ctx, attempts = 3, baseDelayMs = 250) {
+export async function saveChatMessagesWithRetry(db, rows, ctx, attempts = 3, baseDelayMs = 250) {
   for (let i = 0; i < attempts; i++) {
-    const { error } = await supabase.from('chat_conversations').insert(rows);
+    const { error } = await db.from('chat_conversations').insert(rows);
     if (!error) return true;
     console.error(`[Stream] save attempt ${i + 1}/${attempts} failed for ${ctx?.convId}:`, error);
     if (i < attempts - 1) {

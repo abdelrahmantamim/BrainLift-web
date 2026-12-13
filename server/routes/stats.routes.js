@@ -1,84 +1,75 @@
 import express from 'express';
 import { requireAuth } from '../middleware/auth.middleware.js';
-import { getSupabase } from '../config/services.config.js';
+import { getDb } from '../config/services.config.js';
 import logger from '../utils/serverLogger.js';
-import { cacheMiddleware, invalidateCache, cacheConfigs } from '../middleware/cache.middleware.js';
+import { cacheMiddleware, clearDashboardCache } from '../middleware/cache.middleware.js';
 import activityTrackingService from '../services/activityTracking.service.js';
+import { StudyError, sendStudyError } from '../utils/studyErrors.js';
 
 const router = express.Router();
 
-// Authentication is already applied at the server.js level with syncUserToSupabase
+// Authentication is already applied at the server.js level (requireAuth + ensureProfile)
 // Don't reapply here as it overwrites the UUID with Better Auth ID
 
 // Export helper function for use in other routes (backward compatibility)
-export async function trackUserActivity(supabase, userId, activityData) {
+export async function trackUserActivity(db, userId, activityData) {
   return await activityTrackingService.trackActivity(userId, activityData);
 }
 
-// Track activity endpoint (for manual tracking)
-router.post('/track-activity', async (req, res) => {
+// Report an activity from a client.
+//
+// Body: { sessionType, activityId, contentId, startTime?, endTime? }
+// (`activityId` may also be sent as the `Idempotency-Key` header).
+//
+// Quizzes, flashcard sessions, chats and uploads are recorded — and rewarded —
+// by the server when they happen, so a report of one of those is acknowledged
+// and changes nothing. Only studying an uploaded file ('file_study') is
+// recorded from here: once per activityId, for a file the user owns, with the
+// server's own XP amount. Scores, points and titles sent by a client are not read.
+async function reportActivity(req, res) {
   try {
     const userId = req.userId;
-    
-    const {
+    const { sessionType, contentId, startTime, endTime } = req.body || {};
+    const activityId = req.body?.activityId ?? req.body?.idempotencyKey ?? req.get('Idempotency-Key');
+
+    if (!sessionType || typeof sessionType !== 'string') {
+      throw new StudyError(400, 'SESSION_TYPE_REQUIRED', 'sessionType is required');
+    }
+
+    const { recorded, duplicate, session } = await activityTrackingService.trackClientActivity(userId, {
       sessionType,
+      activityId,
       contentId,
-      contentTitle,
       startTime,
       endTime,
-      score,
-      questionsAnswered,
-      correctAnswers,
-      metadata
-    } = req.body;
-    
-    logger.info('Stats', 'Tracking activity for user:', userId, 'Type:', sessionType);
-    
-    // Validate required fields
-    if (!sessionType) {
-      return res.status(400).json({ error: { message: 'sessionType is required' } });
-    }
-    
-    const session = await activityTrackingService.trackActivity(userId, {
-      sessionType,
-      contentId,
-      contentTitle,
-      startTime: startTime || new Date().toISOString(),
-      endTime,
-      score,
-      questionsAnswered,
-      correctAnswers,
-      metadata
     });
-    
-    // Invalidate dashboard cache
-    await invalidateCache([`dashboard:userId:${userId}`]);
-    
+
     res.json({
       success: true,
+      recorded,
+      duplicate,
       session: {
         id: session.id,
         duration: session.duration_minutes,
         pointsEarned: session.pointsEarned
       }
     });
-    
   } catch (error) {
-    logger.error('Stats', 'Error tracking activity:', error);
-    res.status(500).json({ 
-      error: { message: 'Failed to track activity' } 
-    });
+    if (!(error instanceof StudyError)) logger.error('Stats', 'Error tracking activity:', error);
+    sendStudyError(res, error, { message: 'Failed to track activity' });
   }
-});
+}
+
+router.post('/track-activity', reportActivity);
 
 // Get recent activities
 router.get('/recent-activities', async (req, res) => {
   try {
     const userId = req.userId;
-    const supabase = getSupabase();
+    const db = getDb();
     const { limit = 20, offset = 0, type } = req.query;
     
-    let query = supabase
+    let query = db
       .from('user_recent_activities')
       .select('*')
       .eq('user_id', userId)
@@ -126,10 +117,10 @@ router.get('/recent-activities', async (req, res) => {
 router.get('/continue-learning', async (req, res) => {
   try {
     const userId = req.userId;
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Get the most recent study session
-    const { data: lastSession, error } = await supabase
+    const { data: lastSession, error } = await db
       .from('user_study_sessions')
       .select('id, content_id, content_title, session_type, start_time, end_time, duration_minutes, score, questions_answered, correct_answers')
       .eq('user_id', userId)
@@ -161,24 +152,27 @@ router.get('/continue-learning', async (req, res) => {
         let contentQuery;
         switch (lastSession.session_type) {
           case 'quiz':
-            contentQuery = supabase
+            contentQuery = db
               .from('quizzes')
               .select('id, title, description, difficulty')
               .eq('id', lastSession.content_id)
+              .eq('user_id', userId)
               .single();
             break;
           case 'flashcard':
-            contentQuery = supabase
+            contentQuery = db
               .from('flashcard_decks')
               .select('id, name as title, category')
               .eq('id', lastSession.content_id)
+              .eq('user_id', userId)
               .single();
             break;
           case 'chat':
-            contentQuery = supabase
+            contentQuery = db
               .from('study_sessions')
               .select('id, title')
               .eq('id', lastSession.content_id)
+              .eq('user_id', userId)
               .single();
             break;
           default:
@@ -257,9 +251,9 @@ router.get('/dashboard', cacheMiddleware({ ttl: 300, prefix: 'dashboard' }), asy
     const dashboardData = await activityTrackingService.getDashboardStats(userId);
     
     // Get weekly stats (sum of last 7 days)
-    const supabase = getSupabase();
+    const db = getDb();
     const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
-    const { data: weeklyData } = await supabase
+    const { data: weeklyData } = await db
       .from('user_stats_daily')
       .select('total_quizzes, total_flashcards, total_chat_sessions, total_study_minutes')
       .eq('user_id', userId)
@@ -333,18 +327,18 @@ router.get('/dashboard', cacheMiddleware({ ttl: 300, prefix: 'dashboard' }), asy
 router.get('/stats', async (req, res) => {
   try {
     const userId = req.userId;
-    const supabase = getSupabase();
+    const db = getDb();
     
     logger.info('Stats', 'Fetching stats for user:', userId);
     
     // Get study sessions count
-    const { data: sessions, error: sessionsError } = await supabase
+    const { data: sessions, error: sessionsError } = await db
       .from('study_sessions')
       .select('id', { count: 'exact' })
       .eq('user_id', userId);
     
     // Get total study hours from chat conversations
-    const { data: conversations, error: conversationsError } = await supabase
+    const { data: conversations, error: conversationsError } = await db
       .from('chat_conversations')
       .select('created_at')
       .eq('user_id', userId)
@@ -376,14 +370,14 @@ router.get('/stats', async (req, res) => {
     }
     
     // Get achievement count (from quiz completions)
-    const { data: quizResults, error: quizError } = await supabase
+    const { data: quizResults, error: quizError } = await db
       .from('quiz_results')
       .select('score')
       .eq('user_id', userId)
       .gte('score', 80); // Count scores 80% or higher as achievements
     
     // Get current streak (days with activity)
-    const { data: recentActivity } = await supabase
+    const { data: recentActivity } = await db
       .from('study_sessions')
       .select('created_at')
       .eq('user_id', userId)
@@ -468,69 +462,16 @@ router.post('/reset-stats', async (req, res) => {
 });
 
 // Legacy track activities endpoint (for backward compatibility)
-router.post('/activities', async (req, res) => {
-  try {
-    const userId = req.userId;
-    
-    const {
-      sessionType,
-      contentId,
-      contentTitle,
-      startTime,
-      endTime,
-      score,
-      questionsAnswered,
-      correctAnswers,
-      metadata
-    } = req.body;
-    
-    logger.info('Stats', 'Tracking activity for user:', userId, 'Type:', sessionType);
-    
-    // Validate required fields
-    if (!sessionType) {
-      return res.status(400).json({ error: { message: 'sessionType is required' } });
-    }
-    
-    const session = await activityTrackingService.trackActivity(userId, {
-      sessionType,
-      contentId,
-      contentTitle,
-      startTime: startTime || new Date().toISOString(),
-      endTime,
-      score,
-      questionsAnswered,
-      correctAnswers,
-      metadata
-    });
-    
-    // Invalidate dashboard cache
-    await invalidateCache([`dashboard:userId:${userId}`]);
-    
-    res.json({
-      success: true,
-      session: {
-        id: session.id,
-        duration: session.duration_minutes,
-        pointsEarned: session.pointsEarned
-      }
-    });
-    
-  } catch (error) {
-    logger.error('Stats', 'Error tracking activity:', error);
-    res.status(500).json({ 
-      error: { message: 'Failed to track activity' } 
-    });
-  }
-});
+router.post('/activities', reportActivity);
 
 // Legacy get activities endpoint (for backward compatibility)
 router.get('/activities', async (req, res) => {
   try {
     const userId = req.userId;
-    const supabase = getSupabase();
+    const db = getDb();
     const { limit = 20, offset = 0, type } = req.query;
     
-    let query = supabase
+    let query = db
       .from('user_recent_activities')
       .select('*')
       .eq('user_id', userId)
@@ -578,10 +519,10 @@ router.get('/activities', async (req, res) => {
 router.get('/daily-goals', async (req, res) => {
   try {
     const userId = req.userId;
-    const supabase = getSupabase();
+    const db = getDb();
     const { date = new Date().toISOString().split('T')[0] } = req.query;
     
-    const { data: goals, error } = await supabase
+    const { data: goals, error } = await db
       .from('user_daily_goals')
       .select('*')
       .eq('user_id', userId)
@@ -594,7 +535,7 @@ router.get('/daily-goals', async (req, res) => {
     
     if (!goals) {
       // Create default goals - only 3 active goals
-      await supabase
+      await db
         .from('user_daily_goals')
         .insert({
           user_id: userId,
@@ -668,7 +609,7 @@ router.get('/daily-goals', async (req, res) => {
 router.put('/daily-goals', async (req, res) => {
   try {
     const userId = req.userId;
-    const supabase = getSupabase();
+    const db = getDb();
     const { goals } = req.body;
     const today = new Date().toISOString().split('T')[0];
     
@@ -676,7 +617,7 @@ router.put('/daily-goals', async (req, res) => {
       return res.status(400).json({ error: { message: 'Goals object is required' } });
     }
     
-    const { data: updatedGoals, error } = await supabase
+    const { data: updatedGoals, error } = await db
       .from('user_daily_goals')
       .upsert({
         user_id: userId,
@@ -696,7 +637,7 @@ router.put('/daily-goals', async (req, res) => {
     }
     
     // Invalidate cache
-    await invalidateCache([`dashboard:userId:${userId}`]);
+    await clearDashboardCache(userId);
     
     res.json({ success: true, goals: updatedGoals });
     
@@ -712,7 +653,7 @@ router.put('/daily-goals', async (req, res) => {
 router.get('/analytics', async (req, res) => {
   try {
     const userId = req.userId;
-    const supabase = getSupabase();
+    const db = getDb();
     const { period = 'week', type = 'study_time' } = req.query;
     
     let startDate;
@@ -732,7 +673,7 @@ router.get('/analytics', async (req, res) => {
         startDate = new Date(endDate.getTime() - 7 * 24 * 60 * 60 * 1000);
     }
     
-    const { data: analyticsData, error } = await supabase
+    const { data: analyticsData, error } = await db
       .from('user_stats_daily')
       .select('stats_date, total_study_minutes, total_quizzes, total_flashcards')
       .eq('user_id', userId)

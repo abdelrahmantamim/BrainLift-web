@@ -1,7 +1,5 @@
 import { useState } from 'react'
-import Cookies from 'js-cookie'
-
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api'
+import { apiFetch } from '../lib/api'
 
 interface User {
   id: string
@@ -49,10 +47,7 @@ export default function UserManagement() {
 
     try {
       const searchBy = searchType === 'oauth' ? 'email' : searchType
-      const token = Cookies.get('adminToken')
-      const response = await fetch(`${API_URL}/admin/users/search?${searchBy}=${encodeURIComponent(searchTerm.trim())}`, {
-        headers: { 'Authorization': `Bearer ${token}` }
-      })
+      const response = await apiFetch(`/admin/users/search?${searchBy}=${encodeURIComponent(searchTerm.trim())}`)
 
       if (!response.ok) {
         const errorData = await response.json()
@@ -96,10 +91,9 @@ export default function UserManagement() {
     setMessage('')
 
     try {
-      const token = Cookies.get('adminToken')
-      const response = await fetch(`${API_URL}/admin/users/upgrade`, {
+      const response = await apiFetch('/admin/users/upgrade', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           userId,
           tier: newTier,
@@ -217,7 +211,7 @@ export default function UserManagement() {
                 placeholder={
                   searchType === 'email' ? 'user@example.com' :
                   searchType === 'userId' ? 'user-id-123' :
-                  'oauth-user@gmail.com'
+                  'user@example.com'
                 }
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
@@ -371,10 +365,8 @@ export default function UserManagement() {
                   if (!confirm(`Reset all limits for ${foundUser.email}?`)) return
                   setLoading(true)
                   try {
-                    const token = Cookies.get('adminToken')
-                    const res = await fetch(`${API_URL}/admin/users/${foundUser.id}/reset-limit`, {
-                      method: 'POST',
-                      headers: { Authorization: `Bearer ${token}` }
+                    const res = await apiFetch(`/admin/users/${foundUser.id}/reset-limit`, {
+                      method: 'POST'
                     })
                     const data = await res.json()
                     if (!res.ok) throw new Error(data.error?.message)

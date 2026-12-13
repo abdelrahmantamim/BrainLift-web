@@ -1,58 +1,98 @@
 import viralEventMonitor from '../services/viralEventMonitor.service.js';
 import logger from '../utils/serverLogger.js';
 
-// Dynamic rate limit configuration
-let rateLimitConfig = {
+// Rate limit defaults.
+//
+// What a limit is counted against is decided in middleware/rateLimiter.middleware.js:
+// signed-in traffic is counted per user, anonymous traffic per client address,
+// so many people behind one address (a school network) do not share a budget.
+// `skipSuccessfulRequests` makes a limiter count failures only.
+const DEFAULTS = {
   api: {
-    windowMs: 15 * 60 * 1000, // 15 minutes
-    max: 500, // Increased from 100
+    windowMs: 15 * 60 * 1000,
+    max: 600,
     message: 'Too many API requests, please try again later.'
   },
+  // Failed attempts on credential endpoints other than sign-in (password
+  // reset tokens, sign-in codes, provider tokens, change-password).
   auth: {
-    windowMs: 15 * 60 * 1000, // 15 minutes
-    max: 25, // Reduced from 100 to production-ready limit for security
-    message: 'Too many authentication attempts, please try again later.',
-    skipSuccessfulRequests: true // Only count failed attempts
+    windowMs: 15 * 60 * 1000,
+    max: 30,
+    message: 'Too many failed attempts, please try again later.',
+    skipSuccessfulRequests: true
+  },
+  // Failed sign-ins for one account from one address: what stops password guessing.
+  signInAccount: {
+    windowMs: 15 * 60 * 1000,
+    max: 10,
+    message: 'Too many failed sign-in attempts for this account. Please wait a few minutes and try again.',
+    skipSuccessfulRequests: true
+  },
+  // Failed sign-ins from one address across all accounts. Deliberately loose:
+  // a whole school can share one address, people mistype passwords, and once
+  // this trips nobody at that address can sign in until the window ends. It
+  // only has to slow down trying one password against very many accounts.
+  signInAddress: {
+    windowMs: 15 * 60 * 1000,
+    max: 1000,
+    message: 'Too many failed sign-in attempts from this network. Please wait a few minutes and try again.',
+    skipSuccessfulRequests: true
+  },
+  signUp: {
+    windowMs: 60 * 60 * 1000,
+    max: 200,
+    message: 'Too many accounts created from this network. Please try again later.'
+  },
+  // Reset emails requested for one address from one client.
+  passwordResetRequest: {
+    windowMs: 60 * 60 * 1000,
+    max: 5,
+    message: 'Too many password reset requests. Please check your inbox or try again later.'
   },
   chat: {
-    windowMs: 5 * 60 * 1000, // 5 minutes
-    max: 100, // Increased from 20 - users can have conversations
+    windowMs: 5 * 60 * 1000,
+    max: 100,
     message: 'Too many chat messages, please slow down.'
   },
   upload: {
-    windowMs: 60 * 60 * 1000, // 1 hour
-    max: 50, // Increased from 10 - users may upload multiple files
+    windowMs: 60 * 60 * 1000,
+    max: 50,
     message: 'Too many file uploads, please try again later.'
   },
   generation: {
-    windowMs: 15 * 60 * 1000, // 15 minutes
-    max: 50, // Increased from 10 - too restrictive for quiz/flashcard/chart generation
+    windowMs: 15 * 60 * 1000,
+    max: 50,
     message: 'Too many generation requests, please try again later.'
   },
   userChat: {
-    windowMs: 5 * 60 * 1000, // 5 minutes
-    max: 200, // Increased from 50
+    windowMs: 5 * 60 * 1000,
+    max: 200,
     message: 'You have reached your chat message limit, please wait a few minutes.',
     requireAuth: true
   },
   userGeneration: {
-    windowMs: 60 * 60 * 1000, // 1 hour
-    max: 100, // Increased from 20
+    windowMs: 60 * 60 * 1000,
+    max: 100,
     message: 'You have reached your content generation limit for this hour.',
     requireAuth: true
   },
   shareCreation: {
-    windowMs: 60 * 1000, // 1 minute
-    max: 10, // Max 10 shares per minute to prevent spam
+    windowMs: 60 * 1000,
+    max: 10,
     message: 'Too many share links created. Please wait a minute and try again.',
     requireAuth: true
   },
   shareAccess: {
-    windowMs: 60 * 1000, // 1 minute  
-    max: 30, // Max 30 share accesses per minute
+    windowMs: 60 * 1000,
+    max: 120,
     message: 'Too many share access attempts. Please wait and try again.'
   }
 };
+
+const cloneDefaults = (limiterType) => ({ ...DEFAULTS[limiterType] });
+
+// Live configuration (admin dashboard can change it at runtime)
+let rateLimitConfig = Object.fromEntries(Object.keys(DEFAULTS).map((key) => [key, cloneDefaults(key)]));
 
 // Get current configuration
 export const getRateLimitConfig = (limiterType) => {
@@ -66,7 +106,7 @@ export const updateRateLimitConfig = (limiterType, newConfig) => {
       ...rateLimitConfig[limiterType],
       ...newConfig
     };
-    console.log(`[RateLimitConfig] Updated ${limiterType} config:`, rateLimitConfig[limiterType]);
+    logger.info('RateLimitConfig', `Updated ${limiterType} config`, rateLimitConfig[limiterType]);
     return true;
   }
   return false;
@@ -79,31 +119,10 @@ export const getAllRateLimitConfigs = () => {
 
 // Reset to defaults
 export const resetRateLimitConfig = (limiterType) => {
-  const defaults = {
-    api: { windowMs: 15 * 60 * 1000, max: 500 },
-    auth: { windowMs: 15 * 60 * 1000, max: 25, skipSuccessfulRequests: true }, // Production-ready limit
-    chat: { windowMs: 5 * 60 * 1000, max: 100 },
-    upload: { windowMs: 60 * 60 * 1000, max: 50 },
-    generation: { windowMs: 15 * 60 * 1000, max: 50 },
-    userChat: { windowMs: 5 * 60 * 1000, max: 200, requireAuth: true },
-    userGeneration: { windowMs: 60 * 60 * 1000, max: 100, requireAuth: true },
-    shareCreation: { windowMs: 60 * 1000, max: 10, requireAuth: true },
-    shareAccess: { windowMs: 60 * 1000, max: 30 }
-  };
-
-  if (limiterType && defaults[limiterType]) {
-    rateLimitConfig[limiterType] = {
-      ...defaults[limiterType],
-      message: rateLimitConfig[limiterType].message
-    };
+  if (limiterType && DEFAULTS[limiterType]) {
+    rateLimitConfig[limiterType] = cloneDefaults(limiterType);
   } else if (!limiterType) {
-    // Reset all
-    Object.keys(defaults).forEach(key => {
-      rateLimitConfig[key] = {
-        ...defaults[key],
-        message: rateLimitConfig[key].message
-      };
-    });
+    rateLimitConfig = Object.fromEntries(Object.keys(DEFAULTS).map((key) => [key, cloneDefaults(key)]));
   }
 };
 

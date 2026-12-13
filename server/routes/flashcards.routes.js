@@ -1,43 +1,75 @@
 import express from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { authMiddleware } from '../middleware/auth.middleware.js';
-import { getSupabase } from '../config/services.config.js';
+import { getDb } from '../config/services.config.js';
 import { getModelConfig } from '../utils/modelConfig.js';
 import { generateAIResponse } from '../services/ai/unifiedAIService.js';
 import { checkSubscriptionLimit } from '../middleware/subscriptionLimits.middleware.js';
 import { languageMap, detectLanguage } from '../utils/languageDetection.js';
 import unifiedContentExtractor from '../utils/unifiedContentExtractor.js';
-import activityTrackingService from '../services/activityTracking.service.js';
 import logger from '../utils/serverLogger.js';
 import { sanitizeCustomInstructions } from '../utils/promptSanitizer.js';
-import { createHash } from 'node:crypto';
-import { clearDashboardCache } from '../middleware/cache.middleware.js';
+import { query } from '../db/index.js';
+import { completeFlashcardSession } from '../services/flashcardSession.service.js';
+import { generateFlashcardsSchema, manualDeckSchema, cardReviewSchema, titleFromNotes } from '../schemas/flashcard.schemas.js';
+import { StudyError, fileTextUnavailable, isAiNotConfigured, isUnavailable, sendStudyError, validationError } from '../utils/studyErrors.js';
 
 const router = express.Router();
+
+// Replaces req.body with the parsed value; the first problem becomes the message a client can show.
+const validateBody = (schema) => (req, res, next) => {
+  const parsed = schema.safeParse(req.body ?? {});
+  if (!parsed.success) return sendStudyError(res, validationError(parsed.error));
+  req.body = parsed.data;
+  return next();
+};
+
+// `flashcards.position` arrives with the sync migration. Until a database has
+// it, cards are ordered by their creation time alone.
+let positionColumnSeen = false;
+async function cardsHavePosition() {
+  if (positionColumnSeen) return true;
+  try {
+    const { rows } = await query(
+      `SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema() AND table_name = 'flashcards' AND column_name = 'position'`,
+    );
+    positionColumnSeen = rows.length > 0;
+  } catch {
+    return false;
+  }
+  return positionColumnSeen;
+}
+
+/**
+ * Rows for a new deck's cards, in the order given: position 1..n when the
+ * column exists, and creation times one millisecond apart so the order is the
+ * same wherever cards are sorted by `created_at`.
+ */
+async function orderedCardRows(cards, toRow) {
+  const withPosition = await cardsHavePosition();
+  const base = Date.now();
+  return cards.map((card, index) => ({
+    ...toRow(card),
+    created_at: new Date(base + index).toISOString(),
+    ...(withPosition ? { position: index + 1 } : {}),
+  }));
+}
 
 // Auth middleware is already applied at the server level before this router
 // router.use(authMiddleware); // Removed to prevent overriding req.userId
 
 // Create manual flashcard deck
-router.post('/manual', async (req, res) => {
+router.post('/manual', validateBody(manualDeckSchema), async (req, res) => {
   try {
     const { deckName, flashcards, category, tags } = req.body;
-    const supabase = getSupabase();
+    const db = getDb();
     const userId = req.userId;
     
     console.log('[Flashcards] Creating manual deck:', { deckName, cardCount: flashcards?.length });
     
-    // Validate input
-    if (!deckName || !flashcards || flashcards.length === 0) {
-      return res.status(400).json({ error: { message: 'Deck name and flashcards are required' } });
-    }
-    
-    if (flashcards.length > 20) {
-      return res.status(400).json({ error: { message: 'Maximum 20 flashcards allowed per deck' } });
-    }
-    
     // Create deck
-    const { data: deck, error: deckError } = await supabase
+    const { data: deck, error: deckError } = await db
       .from('flashcard_decks')
       .insert([{
         user_id: userId,
@@ -47,16 +79,17 @@ router.post('/manual', async (req, res) => {
         category: category || 'general',
         tags: tags || []
       }])
-      .select('id')
+      .select('id, name')
       .single();
 
     if (deckError) {
+      if (isUnavailable(deckError)) throw deckError;
       console.error('Error creating deck:', deckError);
       return res.status(500).json({ error: { message: 'Failed to create deck' } });
     }
 
     // Prepare flashcards for insertion
-    const flashcardsToInsert = flashcards.map((card, index) => ({
+    const flashcardsToInsert = await orderedCardRows(flashcards, (card) => ({
       deck_id: deck.id,
       question: card.q,
       answer: card.a,
@@ -65,47 +98,48 @@ router.post('/manual', async (req, res) => {
       interval: 1,
       repetitions: 0,
       next_due: new Date().toISOString(),
-      created_at: new Date().toISOString(),
     }));
     
     // Insert flashcards
-    const { data: insertedCards, error: cardsError } = await supabase
+    const { error: cardsError } = await db
       .from('flashcards')
       .insert(flashcardsToInsert);
     
     if (cardsError) {
       console.error('Error creating flashcards:', cardsError);
       // Try to clean up the deck
-      await supabase
+      await db
         .from('flashcard_decks')
         .delete()
-        .eq('id', deck.id);
+        .eq('id', deck.id)
+        .eq('user_id', userId);
+      if (isUnavailable(cardsError)) throw cardsError;
       return res.status(500).json({ error: { message: 'Failed to create flashcards' } });
     }
     
     res.json({
       success: true,
       deckId: deck.id,
-      deckName: deck.name,
+      deckName: deck.name ?? deckName,
       cardCount: flashcards.length,
     });
   } catch (error) {
     console.error('Manual flashcard creation error:', error);
-    res.status(500).json({ error: { message: 'Failed to create manual flashcards' } });
+    sendStudyError(res, error, { message: 'Failed to create manual flashcards' });
   }
 });
 
 // Get all flashcard decks for user
 router.get('/decks', async (req, res) => {
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     const userId = req.userId;
 
     // Get all decks with card counts
-    const { data: decks, error } = await supabase
+    const { data: decks, error } = await db
       .from('flashcard_decks')
       .select(`
-        id, name, file_id, file_name, created_at, last_reviewed,
+        id, name, file_id, file_name, created_at, last_reviewed, category, tags,
         flashcards (
           id,
           next_due,
@@ -135,6 +169,8 @@ router.get('/decks', async (req, res) => {
         dueCount: dueCards.length,
         createdAt: deck.created_at,
         lastReviewed: deck.last_reviewed,
+        category: deck.category || 'general',
+        tags: deck.tags || [],
       };
     });
 
@@ -145,19 +181,13 @@ router.get('/decks', async (req, res) => {
   }
 });
 
-// Generate flashcards from a file or topic
-function validateFlashcardGeneration(req, res, next) {
-  const { fileId, fileIds, topic, content } = req.body || {};
-  if (!fileId && (!Array.isArray(fileIds) || fileIds.length === 0) && !topic && !content) {
-    return res.status(400).json({ error: { message: 'Either file ID(s) or topic/content is required' } });
-  }
-  next();
-}
-
-router.post('/generate', validateFlashcardGeneration, checkSubscriptionLimit('flashcard'), async (req, res) => {
+// Generate flashcards from files, a topic, or pasted notes
+router.post('/generate', validateBody(generateFlashcardsSchema), checkSubscriptionLimit('flashcard'), async (req, res) => {
   try {
-    const { fileId, fileIds, topic, content, languagePreference, numberOfCards, customInstructions, targetLanguage, difficulty, category, tags } = req.body;
-    const supabase = getSupabase();
+    const { fileId, fileIds, topic, languagePreference, numberOfCards, customInstructions, targetLanguage, difficulty, category, tags } = req.body;
+    // Pasted notes arrive as `notes` (web) or `content` (older clients).
+    const content = (req.body.notes ?? req.body.content)?.trim() || undefined;
+    const db = getDb();
     const modelConfig = getModelConfig();
     const userId = req.userId;
     
@@ -165,7 +195,7 @@ router.post('/generate', validateFlashcardGeneration, checkSubscriptionLimit('fl
       fileId, 
       fileIds, 
       topic, 
-      content: content?.substring(0, 50),
+      notesLength: content?.length || 0,
       numberOfCards,
       customInstructions,
       targetLanguage
@@ -174,32 +204,37 @@ router.post('/generate', validateFlashcardGeneration, checkSubscriptionLimit('fl
     let deckName, fileName, sections = [];
     let fileNames = []; // Declare fileNames here so it's available throughout the function
     let allChunks = []; // Declare allChunks here so it's available throughout the function
+    const filesToProcess = fileIds?.length ? fileIds : (fileId ? [fileId] : []);
+    const isFromFiles = filesToProcess.length > 0;
+    const isFromNotes = !isFromFiles && Boolean(content);
+    const MAX_CONTENT_LENGTH = 50000; // characters per AI request
 
-    if (fileId || fileIds) {
+    if (isFromFiles) {
       // Generate from file(s)
-      const filesToProcess = fileIds || [fileId];
-      allChunks = []; // Reset allChunks for file processing
+      const unreadableFiles = [];
 
       for (const fId of filesToProcess) {
         console.log(`[Flashcards] Looking up file: ${fId}`);
         
-        // Get file without user_id filter - let RLS handle security
-        const { data: file, error: fileError } = await supabase
+        // Only the signed-in user's own files can be used as a source.
+        const { data: file, error: fileError } = await db
           .from('files')
           .select('id, name')
           .eq('id', fId)
+          .eq('user_id', userId)
           .single();
 
+        if (isUnavailable(fileError)) throw fileError;
         if (fileError || !file) {
           console.error('File not found:', fId, fileError);
-          continue;
+          throw new StudyError(404, 'FILE_NOT_FOUND', 'File not found');
         }
 
         console.log(`[Flashcards] Processing file: ${file.name}`);
         fileNames.push(file.name);
 
         // Get processed chunks for the file - use same approach as chat
-        const { data: chunks, error: chunksError } = await supabase
+        const { data: chunks, error: chunksError } = await db
           .from('file_chunks')
           .select('id, content, chunk_index, metadata')
           .eq('file_id', fId)
@@ -207,7 +242,7 @@ router.post('/generate', validateFlashcardGeneration, checkSubscriptionLimit('fl
 
         if (chunksError) {
           console.error('Error fetching chunks:', chunksError);
-          continue;
+          throw chunksError;
         }
 
         console.log(`[Flashcards] Found ${chunks?.length || 0} chunks for file ${fId}`);
@@ -356,29 +391,18 @@ router.post('/generate', validateFlashcardGeneration, checkSubscriptionLimit('fl
           });
           
           console.log(`[Flashcards] Processed ${textChunks.length} valid chunks from ${chunks.length} total chunks`);
+          if (textChunks.length === 0) unreadableFiles.push(file.name);
           allChunks.push(...textChunks);
         } else {
-          // Try to use the file's extractedText if no chunks are found
-          if (file.extractedText && file.extractedText.trim().length > 0) {
-            console.log(`[Flashcards] No chunks found, using extractedText for file ${fId}`);
-            allChunks.push({
-              content: file.extractedText,
-              chunk_index: 0,
-              file_id: fId
-            });
-          }
+          unreadableFiles.push(file.name);
         }
       }
 
-      if (allChunks.length === 0) {
-        console.log(`[Flashcards] No chunks found for any files. Files: ${fileNames.join(', ')}`);
-        return res.status(400).json({ 
-          error: { 
-            message: 'No content found in the selected files. The files may still be processing or need to be re-uploaded.',
-            files: fileNames,
-            fileIds: filesToProcess
-          } 
-        });
+      // A deck is only ever built from text that is really in the files. If a
+      // selected file has none, say which one instead of generating around it.
+      if (unreadableFiles.length > 0) {
+        console.log(`[Flashcards] No readable text in: ${unreadableFiles.join(', ')}`);
+        throw fileTextUnavailable(unreadableFiles);
       }
 
       // Combine all chunks into sections for processing
@@ -400,7 +424,6 @@ router.post('/generate', validateFlashcardGeneration, checkSubscriptionLimit('fl
         console.log(`[Flashcards] Processing image file(s) - content length: ${combinedContent.length}`);
       } else {
         // Split content into manageable sections if it's too large
-        const MAX_CONTENT_LENGTH = 50000; // Reduced from 100000 for better processing
         if (combinedContent.length > MAX_CONTENT_LENGTH) {
           // Split into multiple sections
           sections = [];
@@ -427,28 +450,21 @@ router.post('/generate', validateFlashcardGeneration, checkSubscriptionLimit('fl
       }
       fileName = fileNames.join(', ');
 
+    } else if (isFromNotes) {
+      // Generate from pasted notes: the notes are the source material, exactly
+      // like the text of a file. A topic, when given, only names the deck.
+      deckName = topic ? `${topic} Study Set` : titleFromNotes(content, 'Study Notes');
+      fileName = topic || 'Pasted notes';
+      for (let i = 0; i < content.length; i += MAX_CONTENT_LENGTH) {
+        sections.push(content.substring(i, i + MAX_CONTENT_LENGTH));
+      }
     } else {
-      // Generate from topic/content - create more descriptive name
-      if (topic) {
-        deckName = `${topic} Study Set`;
-      } else {
-        // If only content provided, try to extract a topic from first few words
-        const contentPreview = content.substring(0, 100).trim();
-        const firstSentence = contentPreview.split('.')[0];
-        if (firstSentence.length > 5 && firstSentence.length < 50) {
-          deckName = `${firstSentence} Study Cards`;
-        } else {
-          deckName = 'Custom Study Set';
-        }
-      }
+      // Generate from a topic alone
+      deckName = `${topic} Study Set`;
       fileName = topic;
-      
-      // Create content section with custom instructions if provided
-      let fullContent = content || `Generate comprehensive flashcards about: ${topic}`;
-      if (customInstructions && !content) {
-        fullContent = `Generate comprehensive flashcards about: ${topic}. Focus on: ${customInstructions}`;
-      }
-      sections = [fullContent];
+      sections = [customInstructions
+        ? `Generate comprehensive flashcards about: ${topic}. Focus on: ${customInstructions}`
+        : `Generate comprehensive flashcards about: ${topic}`];
     }
 
     console.log(`[Flashcards] Processing ${sections.length} sections`);
@@ -456,11 +472,12 @@ router.post('/generate', validateFlashcardGeneration, checkSubscriptionLimit('fl
     // Generate flashcards for each section
     const allFlashcards = [];
     
-    // Different prompts for file-based vs topic-based generation
-    const isFromFiles = fileId || fileIds;
+    // Files and pasted notes are source material to extract from; a bare
+    // topic is answered from general knowledge.
+    const hasSourceText = isFromFiles || isFromNotes;
     
     // Determine number of cards to generate
-    let cardsToGenerate = Math.min(Math.max(parseInt(numberOfCards, 10) || 15, 1), 50);
+    let cardsToGenerate = numberOfCards ?? 15;
     
     // Check if we're processing an image file (only relevant for file-based generation)
     let isImageFile = false;
@@ -562,7 +579,7 @@ router.post('/generate', validateFlashcardGeneration, checkSubscriptionLimit('fl
         }
       } else if (!isFromFiles && (topic || content)) {
         // For topic-based generation, detect from the topic/content
-        const textToDetect = content || topic;
+        const textToDetect = content ? content.substring(0, 2000) : topic;
         detectedLanguage = await detectLanguage(textToDetect);
         
         console.log(`[Flashcards] Detected language from topic/content:`, detectedLanguage);
@@ -595,7 +612,7 @@ router.post('/generate', validateFlashcardGeneration, checkSubscriptionLimit('fl
 Focus on creating flashcards from any meaningful text found, but understand the content may be limited.`
       : '';
     
-    const systemPrompt = isFromFiles 
+    const systemPrompt = hasSourceText 
       ? `You are an expert tutor helping students master material efficiently.
 
 Given the following study content, generate high-quality flashcards in JSON format. Each flashcard must focus on key concepts, definitions, processes, or critical facts that will help the student recall and understand the material.
@@ -681,7 +698,7 @@ Focus on:
       const section = sections[i];
       
       // Skip empty sections, but allow short ones for topic-based generation
-      const minLength = isFromFiles ? 50 : 10; // Lower threshold for topic-based
+      const minLength = isFromFiles ? 50 : 10; // Lower threshold for topic and notes
       if (!section || section.trim().length < minLength) {
         console.log(`[Flashcards] Skipping section ${i + 1} - too short (${section?.length || 0} chars, min: ${minLength})`);
         continue;
@@ -708,7 +725,7 @@ Focus on:
         // Use unified AI service
         const messages = [
           { role: 'system', content: sectionSystemPrompt },
-          { role: 'user', content: `Generate flashcards from this content:\n\n${section}` }
+          { role: 'user', content: `Generate flashcards from this content:\n\n${isFromNotes && topic ? `Topic: ${topic}\n\n` : ''}${section}` }
         ];
         
         const aiResponse = await generateAIResponse({
@@ -808,12 +825,16 @@ Focus on:
           break;
         }
       } catch (error) {
+        // No AI key: no section can succeed, and the answer is "not available", not "failed".
+        if (isAiNotConfigured(error)) throw error;
         console.error(`Error generating flashcards for section ${i + 1}:`, error);
         // Continue processing other sections
       }
     }
     
     if (allFlashcards.length === 0) {
+      // Nothing usable was created: give the reserved generation back.
+      await req.featureUsage?.release().catch(() => {});
       return res.status(500).json({ error: { message: 'Failed to generate flashcards. Please try again.' } });
     }
 
@@ -867,7 +888,7 @@ Requirements:
 IMPORTANT: Generate the name in the SAME LANGUAGE as the questions below.
 ${languageInstruction}
 
-Original Topic: ${topic || 'General Study'}
+Original Topic: ${topic || (isFromNotes ? 'Pasted study notes' : 'General Study')}
 
 Sample Questions:
 ${finalFlashcards.slice(0, 3).map(card => card.q).join('\n')}
@@ -915,7 +936,7 @@ Requirements:
     // Create deck
     const deckId = uuidv4();
 
-    const { error: deckError } = await supabase
+    const { error: deckError } = await db
       .from('flashcard_decks')
       .insert({
         id: deckId,
@@ -932,12 +953,15 @@ Requirements:
       });
 
     if (deckError) {
+      if (isUnavailable(deckError)) throw deckError;
       console.error('Error creating deck:', deckError);
+      // Nothing usable was created: give the reserved generation back.
+      await req.featureUsage?.release().catch(() => {});
       return res.status(500).json({ error: { message: 'Failed to create flashcard deck' } });
     }
 
     // Insert flashcards
-    const flashcardsToInsert = finalFlashcards.map(card => ({
+    const flashcardsToInsert = await orderedCardRows(finalFlashcards, (card) => ({
       id: uuidv4(),
       deck_id: deckId,
       question: card.q,
@@ -947,17 +971,19 @@ Requirements:
       ease_factor: 2.5,
       interval: 1,
       repetitions: 0,
-      created_at: new Date().toISOString(),
     }));
 
-    const { error: cardsError } = await supabase
+    const { error: cardsError } = await db
       .from('flashcards')
       .insert(flashcardsToInsert);
 
     if (cardsError) {
       console.error('Error inserting flashcards:', cardsError);
       // Try to clean up the deck
-      await supabase.from('flashcard_decks').delete().eq('id', deckId);
+      await db.from('flashcard_decks').delete().eq('id', deckId).eq('user_id', userId);
+      if (isUnavailable(cardsError)) throw cardsError;
+      // Nothing usable was created: give the reserved generation back.
+      await req.featureUsage?.release().catch(() => {});
       return res.status(500).json({ error: { message: 'Failed to save flashcards' } });
     }
 
@@ -976,20 +1002,40 @@ Requirements:
       })),
     });
   } catch (error) {
-    console.error('Generate flashcards error:', error);
-    res.status(500).json({ error: { message: 'Failed to generate flashcards' } });
+    if (!(error instanceof StudyError)) console.error('Generate flashcards error:', error);
+    // Nothing was created, so the generation this request reserved is given back.
+    await req.featureUsage?.release().catch(() => {});
+    sendStudyError(res, error, { message: 'Failed to generate flashcards' });
   }
 });
+
+// A deck's cards in their stored order (position first once the column exists).
+async function deckCardsQuery(db, deckId) {
+  const columns = 'id, question, answer, citation, next_due, ease_factor, interval, repetitions, last_reviewed, created_at';
+  if (await cardsHavePosition()) {
+    return db
+      .from('flashcards')
+      .select(`${columns}, position`)
+      .eq('deck_id', deckId)
+      .order('position', { ascending: true })
+      .order('created_at', { ascending: true });
+  }
+  return db
+    .from('flashcards')
+    .select(columns)
+    .eq('deck_id', deckId)
+    .order('created_at', { ascending: true });
+}
 
 // Get flashcards for a deck
 router.get('/decks/:deckId', async (req, res) => {
   try {
     const { deckId } = req.params;
-    const supabase = getSupabase();
+    const db = getDb();
     const userId = req.userId;
 
     // Get deck info
-    const { data: deck, error: deckError } = await supabase
+    const { data: deck, error: deckError } = await db
       .from('flashcard_decks')
       .select('id, name, file_name, created_at, last_reviewed')
       .eq('id', deckId)
@@ -1001,11 +1047,7 @@ router.get('/decks/:deckId', async (req, res) => {
     }
 
     // Get all cards
-    const { data: cards, error: cardsError } = await supabase
-      .from('flashcards')
-      .select('id, question, answer, citation, next_due, ease_factor, interval, repetitions, last_reviewed, created_at')
-      .eq('deck_id', deckId)
-      .order('created_at', { ascending: true });
+    const { data: cards, error: cardsError } = await deckCardsQuery(db, deckId);
 
     if (cardsError) {
       console.error('Error fetching cards:', cardsError);
@@ -1044,7 +1086,7 @@ router.patch('/decks/:deckId/rename', async (req, res) => {
   try {
     const { deckId } = req.params;
     const { name } = req.body;
-    const supabase = getSupabase();
+    const db = getDb();
     const userId = req.userId;
 
     if (!name || !name.trim()) {
@@ -1052,7 +1094,7 @@ router.patch('/decks/:deckId/rename', async (req, res) => {
     }
 
     // Verify ownership and update
-    const { data: deck, error } = await supabase
+    const { data: deck, error } = await db
       .from('flashcard_decks')
       .update({ name: name.trim() })
       .eq('id', deckId)
@@ -1075,11 +1117,11 @@ router.patch('/decks/:deckId/rename', async (req, res) => {
 router.delete('/decks/:deckId', async (req, res) => {
   try {
     const { deckId } = req.params;
-    const supabase = getSupabase();
+    const db = getDb();
     const userId = req.userId;
 
     // Verify ownership
-    const { data: deck, error: deckError } = await supabase
+    const { data: deck, error: deckError } = await db
       .from('flashcard_decks')
       .select('id')
       .eq('id', deckId)
@@ -1091,16 +1133,17 @@ router.delete('/decks/:deckId', async (req, res) => {
     }
 
     // Delete flashcards first (cascade should handle this, but being explicit)
-    await supabase
+    await db
       .from('flashcards')
       .delete()
       .eq('deck_id', deckId);
 
     // Delete deck
-    const { error: deleteError } = await supabase
+    const { error: deleteError } = await db
       .from('flashcard_decks')
       .delete()
-      .eq('id', deckId);
+      .eq('id', deckId)
+      .eq('user_id', userId);
 
     if (deleteError) {
       console.error('Error deleting deck:', deleteError);
@@ -1118,30 +1161,36 @@ router.delete('/decks/:deckId', async (req, res) => {
 router.patch('/cards/:cardId/review', async (req, res) => {
   try {
     const { cardId } = req.params;
-    const { easeFactor, interval, repetitions, nextDue } = req.body;
-    const supabase = getSupabase();
+    const db = getDb();
     const userId = req.userId;
 
     // Verify the card's deck belongs to the user before mutating its review state.
-    const { data: ownedCard, error: fetchError } = await supabase
+    const { data: ownedCard, error: fetchError } = await db
       .from('flashcards')
       .select('deck_id')
       .eq('id', cardId)
       .single();
+    if (isUnavailable(fetchError)) throw fetchError;
     if (fetchError || !ownedCard) {
       return res.status(404).json({ error: { message: 'Card not found' } });
     }
-    const { data: ownedDeck, error: deckError } = await supabase
+    const { data: ownedDeck, error: deckError } = await db
       .from('flashcard_decks')
       .select('id')
       .eq('id', ownedCard.deck_id)
       .eq('user_id', userId)
       .single();
+    if (isUnavailable(deckError)) throw deckError;
     if (deckError || !ownedDeck) {
       return res.status(403).json({ error: { message: 'Unauthorized' } });
     }
 
-    const { error } = await supabase
+    // The schedule is stored only if it is one a review can produce.
+    const parsed = cardReviewSchema.safeParse(req.body ?? {});
+    if (!parsed.success) throw validationError(parsed.error);
+    const { easeFactor, interval, repetitions, nextDue } = parsed.data;
+
+    const { error } = await db
       .from('flashcards')
       .update({
         ease_factor: easeFactor,
@@ -1150,31 +1199,26 @@ router.patch('/cards/:cardId/review', async (req, res) => {
         next_due: nextDue,
         last_reviewed: new Date().toISOString(),
       })
-      .eq('id', cardId);
+      .eq('id', cardId)
+      .eq('deck_id', ownedDeck.id);
 
     if (error) {
+      if (isUnavailable(error)) throw error;
       console.error('Error updating card:', error);
       return res.status(500).json({ error: { message: 'Failed to update card' } });
     }
 
     // Update deck last reviewed date
-    const { data: card } = await supabase
-      .from('flashcards')
-      .select('deck_id')
-      .eq('id', cardId)
-      .single();
-
-    if (card) {
-      await supabase
-        .from('flashcard_decks')
-        .update({ last_reviewed: new Date().toISOString() })
-        .eq('id', card.deck_id);
-    }
+    await db
+      .from('flashcard_decks')
+      .update({ last_reviewed: new Date().toISOString() })
+      .eq('id', ownedDeck.id)
+      .eq('user_id', userId);
     
     res.json({ success: true });
   } catch (error) {
-    console.error('Update card error:', error);
-    res.status(500).json({ error: { message: 'Failed to update card review' } });
+    if (!(error instanceof StudyError)) console.error('Update card error:', error);
+    sendStudyError(res, error, { message: 'Failed to update card review' });
   }
 });
 
@@ -1187,8 +1231,8 @@ router.post('/session/start', async (req, res) => {
     if (!deckId) {
       return res.status(400).json({ error: { message: 'deckId is required' } });
     }
-    const supabase = getSupabase();
-    const { data: deck, error: deckError } = await supabase
+    const db = getDb();
+    const { data: deck, error: deckError } = await db
       .from('flashcard_decks')
       .select('id')
       .eq('id', deckId)
@@ -1215,124 +1259,35 @@ router.post('/session/start', async (req, res) => {
 // Complete flashcard study session (for bulk reviews)
 router.post('/session/complete', async (req, res) => {
   try {
-    const {
+    const { deckId, cardsReviewed, cardIds, correctAnswers, startTime, endTime, sessionData, completionId } = req.body || {};
+
+    const { duplicate, session } = await completeFlashcardSession({
+      userId: req.userId,
+      completionId,
       deckId,
-      cardsReviewed,
+      cardIds: cardsReviewed ?? cardIds,
       correctAnswers,
       startTime,
       endTime,
       sessionData,
-      completionId
-    } = req.body;
-    
-    const supabase = getSupabase();
-    const userId = req.userId;
-    
-    console.log('[Flashcards] Completing study session:', {
-      deckId,
-      cardsReviewed: cardsReviewed?.length || 0,
-      correctAnswers
     });
-    
-    // Validate required fields
-    const parsedStart = new Date(startTime || Date.now() - 5 * 60 * 1000);
-    const parsedEnd = new Date(endTime || Date.now());
-    if (
-      !deckId ||
-      (completionId !== undefined && (typeof completionId !== 'string' || completionId.length > 120)) ||
-      !Array.isArray(cardsReviewed) ||
-      cardsReviewed.length === 0 ||
-      !Number.isInteger(correctAnswers) ||
-      correctAnswers < 0 ||
-      correctAnswers > cardsReviewed.length ||
-      !Number.isFinite(parsedStart.getTime()) ||
-      !Number.isFinite(parsedEnd.getTime()) ||
-      parsedEnd < parsedStart
-    ) {
-      return res.status(400).json({ 
-        error: { message: 'Invalid flashcard completion payload' }
-      });
-    }
-    const uniqueCardIds = [...new Set(cardsReviewed)];
-    if (uniqueCardIds.length !== cardsReviewed.length) {
-      return res.status(400).json({ error: { message: 'Invalid flashcard completion payload' } });
-    }
-    const effectiveCompletionId = completionId || createHash('sha256')
-      .update(`${userId}:${deckId}:${parsedStart.toISOString()}:${parsedEnd.toISOString()}:${[...uniqueCardIds].sort().join(',')}`)
-      .digest('hex');
-    
-    // Get deck info
-    const { data: deck, error: deckError } = await supabase
-      .from('flashcard_decks')
-      .select('name')
-      .eq('id', deckId)
-      .eq('user_id', userId)
-      .single();
-    
-    if (deckError) {
-      console.error('Error fetching deck:', deckError);
-      return res.status(404).json({ error: { message: 'Deck not found' } });
-    }
-    
-    // Calculate session duration
-    const start = parsedStart;
-    const end = parsedEnd;
-    const durationMinutes = Math.round((end - start) / (1000 * 60));
-    
-    // Calculate score
-    const totalCards = cardsReviewed.length;
-    const score = totalCards > 0 ? Math.round((correctAnswers / totalCards) * 100) : 0;
+    if (duplicate) return res.json({ success: true, duplicate: true });
 
-    const { data: ownedCards, error: cardsError } = await supabase
-      .from('flashcards')
-      .select('id')
-      .eq('deck_id', deckId)
-      .in('id', uniqueCardIds);
-    if (cardsError || ownedCards?.length !== uniqueCardIds.length) {
-      return res.status(400).json({ error: { message: 'Reviewed cards do not belong to this deck' } });
-    }
-
-    const { data: completion, error: completionError } = await supabase.rpc('complete_flashcard_session', {
-      p_user_id: userId,
-      p_deck_id: deckId,
-      p_card_ids: uniqueCardIds,
-      p_correct_answers: correctAnswers,
-      p_start_time: start.toISOString(),
-      p_end_time: end.toISOString(),
-      p_completion_id: effectiveCompletionId,
-      p_session_data: sessionData || {},
-    });
-    if (completionError) {
-      console.error('Error tracking flashcard session:', completionError);
-      return res.status(503).json({ error: { message: 'Failed to record flashcard session', code: 'SESSION_TRACKING_FAILED' } });
-    }
-    const completionResult = Array.isArray(completion) ? completion[0] : completion;
-    if (completionResult?.duplicate) return res.json({ success: true, duplicate: true });
-    if (!completionResult?.session_id) {
-      return res.status(503).json({ error: { message: 'Failed to record flashcard session', code: 'SESSION_TRACKING_FAILED' } });
-    }
-    try {
-      await activityTrackingService.checkAndUnlockAchievements(supabase, userId, 'flashcard', score, totalCards);
-    } catch (achievementError) {
-      logger.error('Flashcards', 'Failed to refresh flashcard achievements:', achievementError);
-    }
-    await clearDashboardCache(userId).catch(error => logger.error('Flashcards', 'Failed to clear dashboard cache:', error));
-    
     res.json({
       success: true,
       session: {
-        deckId,
-        totalCards,
-        correctAnswers,
-        score,
-        duration: durationMinutes,
-        averageTimePerCard: Math.round((durationMinutes * 60) / totalCards) // seconds
-      }
+        deckId: session.deckId,
+        totalCards: session.totalCards,
+        correctAnswers: session.correctAnswers,
+        score: session.score,
+        duration: session.duration,
+        averageTimePerCard: session.averageTimePerCard,
+        pointsEarned: session.pointsEarned,
+      },
     });
-    
   } catch (error) {
-    console.error('Flashcard session completion error:', error);
-    res.status(500).json({ error: { message: 'Failed to complete study session' } });
+    if (!(error instanceof StudyError)) console.error('Flashcard session completion error:', error);
+    sendStudyError(res, error, { message: 'Failed to complete study session' });
   }
 });
 
@@ -1341,7 +1296,7 @@ router.put('/cards/:cardId', async (req, res) => {
   try {
     const { cardId } = req.params;
     const { question, answer } = req.body;
-    const supabase = getSupabase();
+    const db = getDb();
     const userId = req.userId;
 
     console.log(`[Flashcards] Updating card ${cardId}`);
@@ -1352,7 +1307,7 @@ router.put('/cards/:cardId', async (req, res) => {
     }
 
     // First verify the card belongs to the user
-    const { data: card, error: fetchError } = await supabase
+    const { data: card, error: fetchError } = await db
       .from('flashcards')
       .select('deck_id')
       .eq('id', cardId)
@@ -1363,7 +1318,7 @@ router.put('/cards/:cardId', async (req, res) => {
     }
 
     // Verify the deck belongs to the user
-    const { data: deck, error: deckError } = await supabase
+    const { data: deck, error: deckError } = await db
       .from('flashcard_decks')
       .select('id')
       .eq('id', card.deck_id)
@@ -1375,7 +1330,7 @@ router.put('/cards/:cardId', async (req, res) => {
     }
 
     // Update the card
-    const { data: updatedCard, error: updateError } = await supabase
+    const { data: updatedCard, error: updateError } = await db
       .from('flashcards')
       .update({
         question: question.trim(),
@@ -1411,13 +1366,13 @@ router.put('/cards/:cardId', async (req, res) => {
 router.delete('/cards/:cardId', async (req, res) => {
   try {
     const { cardId } = req.params;
-    const supabase = getSupabase();
+    const db = getDb();
     const userId = req.userId;
 
     console.log(`[Flashcards] Deleting card ${cardId}`);
 
     // First verify the card belongs to the user
-    const { data: card, error: fetchError } = await supabase
+    const { data: card, error: fetchError } = await db
       .from('flashcards')
       .select('deck_id')
       .eq('id', cardId)
@@ -1428,7 +1383,7 @@ router.delete('/cards/:cardId', async (req, res) => {
     }
 
     // Verify the deck belongs to the user
-    const { data: deck, error: deckError } = await supabase
+    const { data: deck, error: deckError } = await db
       .from('flashcard_decks')
       .select('id')
       .eq('id', card.deck_id)
@@ -1440,7 +1395,7 @@ router.delete('/cards/:cardId', async (req, res) => {
     }
 
     // Delete the card
-    const { error: deleteError } = await supabase
+    const { error: deleteError } = await db
       .from('flashcards')
       .delete()
       .eq('id', cardId);
@@ -1466,11 +1421,11 @@ router.delete('/cards/:cardId', async (req, res) => {
 router.get('/decks/:deckId/edit', async (req, res) => {
   try {
     const { deckId } = req.params;
-    const supabase = getSupabase();
+    const db = getDb();
     const userId = req.userId;
 
     // Get deck info
-    const { data: deck, error: deckError } = await supabase
+    const { data: deck, error: deckError } = await db
       .from('flashcard_decks')
       .select('id, name, file_name, created_at, category, tags, language')
       .eq('id', deckId)
@@ -1482,11 +1437,7 @@ router.get('/decks/:deckId/edit', async (req, res) => {
     }
 
     // Get all cards with full details
-    const { data: cards, error: cardsError } = await supabase
-      .from('flashcards')
-      .select('id, question, answer, citation, next_due, ease_factor, interval, repetitions, last_reviewed, created_at')
-      .eq('deck_id', deckId)
-      .order('created_at', { ascending: true });
+    const { data: cards, error: cardsError } = await deckCardsQuery(db, deckId);
 
     if (cardsError) {
       console.error('Error fetching cards for editing:', cardsError);

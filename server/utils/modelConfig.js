@@ -1,4 +1,4 @@
-import { getSupabase } from '../config/services.config.js';
+import { getDb } from '../config/services.config.js';
 
 // Model configuration cache
 let modelConfig = {
@@ -12,10 +12,10 @@ let modelConfig = {
 async function loadModelConfig() {
   try {
     console.log('Loading model configuration from database...');
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Fetch active model assignments with joined model data
-    const { data: assignments, error } = await supabase
+    const { data: assignments, error } = await db
       .from('model_assignments')
       .select(`
         feature,
@@ -37,9 +37,12 @@ async function loadModelConfig() {
       .eq('is_active', true);
     
     if (error) {
-      console.error('Error loading model config:', error);
+      console.error('Error loading model config:', error.message || error);
       // Fall back to defaults if database query fails
       useDefaultModels();
+      // The database was unreachable (e.g. still starting): the defaults are a
+      // stand-in, so look again shortly instead of keeping them until restart.
+      if (error.code === 'SERVICE_UNAVAILABLE') scheduleReload();
       return;
     }
     
@@ -77,6 +80,18 @@ async function loadModelConfig() {
     console.error('Failed to load model config:', error);
     useDefaultModels();
   }
+}
+
+let reloadTimer = null;
+
+function scheduleReload(delayMs = 15000) {
+  if (reloadTimer) return;
+  reloadTimer = setTimeout(() => {
+    reloadTimer = null;
+    loadModelConfig();
+  }, delayMs);
+  // Never keep the process alive just for this.
+  if (typeof reloadTimer.unref === 'function') reloadTimer.unref();
 }
 
 // Helper function to set default models

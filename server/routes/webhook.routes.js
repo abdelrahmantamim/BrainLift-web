@@ -1,5 +1,5 @@
 import express from 'express';
-import { getSupabase } from '../config/services.config.js';
+import { getDb } from '../config/services.config.js';
 import logger from '../utils/serverLogger.js';
 
 const router = express.Router();
@@ -103,7 +103,7 @@ router.post('/', async (req, res) => {
       transferred_to,
     });
 
-    const supabase = getSupabase();
+    const db = getDb();
 
     // Handle TRANSFER events separately (they don't have app_user_id)
     if (type === 'TRANSFER') {
@@ -116,7 +116,7 @@ router.post('/', async (req, res) => {
 
       // Downgrade source users to free
       for (const userId of fromIds) {
-        const { error } = await supabase
+        const { error } = await db
           .from('profiles')
           .update({
             subscription_tier: 'free',
@@ -155,7 +155,7 @@ router.post('/', async (req, res) => {
 
     if (GRANT_EVENTS.includes(type)) {
       // Grant or update subscription
-      const { error } = await supabase
+      const { error } = await db
         .from('profiles')
         .update({
           subscription_tier: tier,
@@ -173,7 +173,7 @@ router.post('/', async (req, res) => {
 
     } else if (REVOKE_EVENTS.includes(type)) {
       // Revoke subscription - downgrade to free
-      const { error } = await supabase
+      const { error } = await db
         .from('profiles')
         .update({
           subscription_tier: 'free',

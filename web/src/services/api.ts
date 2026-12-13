@@ -1,10 +1,30 @@
 import axios from 'axios';
 import type { AxiosError, AxiosInstance, InternalAxiosRequestConfig } from 'axios';
-import { API_BASE_URL, TOKEN_KEY, USER_KEY } from '@/config/constants';
+import { API_BASE_URL, TOKEN_KEY } from '@/config/constants';
 import { authService } from '@/services/auth.service';
+import type { RefreshResult } from '@/services/auth.service';
 import { isLimitReachedCode } from '@/utils/limitCodes';
 import { trackEvent } from '@/utils/analytics';
+import { NETWORK_ERROR_MESSAGE, SERVICE_UNAVAILABLE_MESSAGE, messageForResponse } from '@/lib/apiErrors';
 import toast from 'react-hot-toast';
+
+declare module 'axios' {
+  interface AxiosRequestConfig {
+    /**
+     * `true` — never show the global error toast for this request (the caller
+     * shows its own inline state or message).
+     * `false` — always show it, even for a GET.
+     * Left out — reads (GET/HEAD/OPTIONS) are background work and stay quiet;
+     * everything else is something the user just asked for and gets a toast.
+     */
+    silent?: boolean;
+  }
+}
+
+type RetriableConfig = InternalAxiosRequestConfig & {
+  _retry?: boolean;
+  _retryCount503?: number;
+};
 
 // Create axios instance
 const api: AxiosInstance = axios.create({
@@ -33,31 +53,81 @@ api.interceptors.request.use(
   }
 );
 
-// Token refresh state
-let isRefreshing = false;
-let failedQueue: Array<{
-  resolve: (token: string | null) => void;
-  reject: (error: unknown) => void;
-}> = [];
+const BACKGROUND_METHODS = ['get', 'head', 'options'];
 
-function processQueue(error: unknown, token: string | null = null) {
-  failedQueue.forEach((prom) => {
-    if (error) {
-      prom.reject(error);
-    } else {
-      prom.resolve(token);
-    }
-  });
-  failedQueue = [];
+/** Whether the global error toast is suppressed for this request. */
+function isSilent(config: RetriableConfig | undefined): boolean {
+  if (!config) return true;
+  if (typeof config.silent === 'boolean') return config.silent;
+  return BACKGROUND_METHODS.includes((config.method ?? '').toLowerCase());
+}
+
+// A 401 from these says "wrong password" or "no session yet", never "your
+// session ended"; the screens that call them show their own message.
+const AUTH_ENDPOINTS = [
+  '/auth/session',
+  '/auth/get-session',
+  '/auth/sign-in',
+  '/auth/sign-up',
+  '/auth/sign-out',
+  '/auth/providers',
+  '/oauth/',
+];
+
+function isAuthEndpoint(url: string | undefined): boolean {
+  return !!url && AUTH_ENDPOINTS.some((path) => url.includes(path));
+}
+
+function bearerOf(config: RetriableConfig): string | null {
+  const header = config.headers?.Authorization;
+  return typeof header === 'string' && header.startsWith('Bearer ') ? header.slice(7) : null;
+}
+
+// One refresh at a time: every request that hits a 401 while it is running
+// waits for the same answer.
+let refreshInFlight: Promise<RefreshResult> | null = null;
+
+function refreshSessionOnce(): Promise<RefreshResult> {
+  if (!refreshInFlight) {
+    refreshInFlight = Promise.resolve()
+      .then(() => authService.refreshSession())
+      .then((result): RefreshResult => result ?? { status: 'unavailable' })
+      .catch((): RefreshResult => ({ status: 'unavailable' }))
+      .finally(() => {
+        refreshInFlight = null;
+      });
+  }
+  return refreshInFlight;
+}
+
+// Every request that learns the session is over shares one sign-out.
+let endingSession: Promise<void> | null = null;
+
+/** The single place a rejected session ends: the store's sign-out path. */
+function endExpiredSession(): Promise<void> {
+  if (!endingSession) {
+    endingSession = import('@/store/authStore')
+      .then(({ useAuthStore }) => useAuthStore.getState().logout({ reason: 'expired' }))
+      .catch((error) => {
+        console.error('Failed to end the expired session:', error);
+      })
+      .finally(() => {
+        endingSession = null;
+      });
+  }
+  return endingSession;
 }
 
 // Response interceptor
 api.interceptors.response.use(
   (response) => response,
   async (error: AxiosError) => {
-    const originalRequest = error.config as InternalAxiosRequestConfig & {
-      _retry?: boolean;
-    };
+    const originalRequest = error.config as RetriableConfig | undefined;
+    const silent = isSilent(originalRequest);
+
+    if (axios.isCancel(error) || !originalRequest) {
+      return Promise.reject(error);
+    }
 
     // Handle 402 Payment Required (web paywall). The server enforces this for
     // free-tier users on web sessions. Refreshing the tier updates the auth
@@ -113,130 +183,104 @@ api.interceptors.response.use(
       }
     }
 
-    // Handle 401 errors - session expired
-    if (error.response?.status === 401 && !originalRequest._retry) {
-      // Don't attempt refresh for auth-related endpoints
-      const skipRefreshUrls = [
-        '/auth/session',
-        '/auth/get-session',
-        '/auth/sign-in',
-        '/auth/sign-up',
-        '/auth/session/extend-session',
-      ];
-      if (skipRefreshUrls.some((url) => originalRequest.url?.includes(url))) {
+    // Handle 401. Only a definite "no" from the server ends the session; a
+    // refresh that could not be completed (offline, 5xx) changes nothing.
+    if (error.response?.status === 401) {
+      if (isAuthEndpoint(originalRequest.url)) {
         return Promise.reject(error);
       }
 
-      // Check if we're already on auth pages
-      const authPaths = ['/login', '/auth/login', '/auth/register', '/auth/forgot-password', '/auth/reset-password', '/'];
-      if (authPaths.some(path => window.location.pathname === path || window.location.pathname.startsWith('/share/'))) {
+      const currentToken = localStorage.getItem(TOKEN_KEY);
+      if (!currentToken) {
+        // Nobody is signed in (a public page, or a request that raced a
+        // sign-out): there is no session to end and nothing to tell the user.
         return Promise.reject(error);
       }
 
-      // If already refreshing, queue this request
-      if (isRefreshing) {
-        return new Promise((resolve, reject) => {
-          failedQueue.push({ resolve, reject });
-        }).then((token) => {
-          if (token) {
-            originalRequest.headers.Authorization = `Bearer ${token}`;
-          }
+      if (!originalRequest._retry) {
+        originalRequest._retry = true;
+
+        if (bearerOf(originalRequest) !== currentToken) {
+          // Sent before sign-in finished, or with a token that has since been
+          // replaced: the current one has not been tried yet.
+          originalRequest.headers.Authorization = `Bearer ${currentToken}`;
           return api(originalRequest);
-        }).catch((err) => {
-          return Promise.reject(err);
-        });
-      }
+        }
 
-      originalRequest._retry = true;
-      isRefreshing = true;
+        const outcome = await refreshSessionOnce();
 
-      try {
-        const newToken = await authService.refreshSession();
-
-        if (newToken) {
-          // Refresh succeeded - retry original request and process queue
-          originalRequest.headers.Authorization = `Bearer ${newToken}`;
-          processQueue(null, newToken);
+        if (outcome.status === 'refreshed') {
+          originalRequest.headers.Authorization = `Bearer ${outcome.token}`;
           return api(originalRequest);
-        } else {
-          // Refresh failed - clear auth and redirect
-          processQueue(error);
-          localStorage.removeItem(USER_KEY);
-          localStorage.removeItem(TOKEN_KEY);
-          window.location.href = '/auth/login';
+        }
+
+        if (outcome.status === 'expired') {
+          // Concurrent 401s all arrive here; logout() runs once and says so once.
+          await endExpiredSession();
           return Promise.reject(error);
         }
-      } catch (refreshError) {
-        processQueue(refreshError);
-        localStorage.removeItem(USER_KEY);
-        localStorage.removeItem(TOKEN_KEY);
-        window.location.href = '/auth/login';
-        return Promise.reject(refreshError);
-      } finally {
-        isRefreshing = false;
+
+        // The refresh could not be completed. Keep the session and report the
+        // real problem — the connection — for something the user asked for.
+        if (!silent) {
+          toast.error(NETWORK_ERROR_MESSAGE);
+        }
+        return Promise.reject(error);
       }
+      // A second 401 with a freshly accepted token is this endpoint's own
+      // answer, not an expired session: fall through to the ordinary handling.
     }
 
-    // Handle 503 Service Unavailable (transient identity-mapping DB errors in
-    // syncUser middleware). Bounded retry: up to 2 retries (3 attempts total)
-    // with 500ms then 1500ms delays, tracked via _retryCount503 on the request
-    // config. Retries go through the same `api` instance so a retried response
-    // still passes through these interceptors. On final failure, toast the
-    // copy here and reject — the generic toast block below must not also fire
-    // for this status, so no double-toast.
-    if (error.response?.status === 503) {
-      const cfg = originalRequest as InternalAxiosRequestConfig & {
-        _retry?: boolean;
-        _retryCount503?: number;
-      };
-      cfg._retryCount503 = (cfg._retryCount503 ?? 0) + 1;
-      if (cfg._retryCount503 <= 2) {
-        await new Promise((resolve) => setTimeout(resolve, cfg._retryCount503 === 1 ? 500 : 1500));
-        return api(cfg);
-      }
-      toast.error('Temporary server issue — please try again in a moment.');
+    // Handle 503 Service Unavailable (the server could not reach its
+    // database). Bounded retry: up to 2 retries (3 attempts total) with 500ms
+    // then 1500ms delays, tracked via _retryCount503 on the request config.
+    // Retries go through the same `api` instance so a retried response still
+    // passes through these interceptors. A 503 never ends the session.
+    // A feature the server has not been set up for (no AI key, no push keys)
+    // also answers 503, with a code ending in _NOT_CONFIGURED. Asking again
+    // cannot help, and the screen that asked shows the server's own sentence.
+    const code503 = (error.response?.data as { error?: { code?: unknown } } | undefined)?.error?.code;
+    if (error.response?.status === 503 && typeof code503 === 'string' && code503.endsWith('_NOT_CONFIGURED')) {
       return Promise.reject(error);
     }
 
-    // Handle other errors
+    if (error.response?.status === 503) {
+      originalRequest._retryCount503 = (originalRequest._retryCount503 ?? 0) + 1;
+      if (originalRequest._retryCount503 <= 2) {
+        await new Promise((resolve) => setTimeout(resolve, originalRequest._retryCount503 === 1 ? 500 : 1500));
+        return api(originalRequest);
+      }
+      if (!silent) {
+        toast.error(SERVICE_UNAVAILABLE_MESSAGE);
+      }
+      return Promise.reject(error);
+    }
+
+    if (silent) {
+      return Promise.reject(error);
+    }
+
+    // Everything below is a failure of something the user just asked for.
     if (error.response) {
-      const errorData = error.response.data as { message?: string; error?: { message?: string } };
-      const message = errorData?.message ||
-                     errorData?.error?.message ||
-                     'An error occurred';
+      const { status, data, headers } = error.response;
 
-      // Don't show toast for validation errors (handled by forms), session
-      // checks, paywall blocks (handled by paywall screen + redirect), or
-      // 429s with a recognized limit code (handled above by the
-      // LimitReachedModal — already returned early, but guarded here too so
-      // this block never double-toasts if the branch order ever changes).
-      const is429WithLimitCode =
-        error.response.status === 429 &&
-        isLimitReachedCode((errorData?.error as { code?: string } | undefined)?.code);
-
-      // Don't toast for a duplicate content report — ReportContentModal
-      // renders its own friendly "Already reported" state instead of an
-      // error toast (server returns 400 for a repeat report by the same user).
-      const isDuplicateReport =
-        error.response.status === 400 &&
-        originalRequest.url?.includes('/share/report-content');
-
-      if (
-        error.response.status !== 422 &&
-        error.response.status !== 402 &&
-        error.response.status !== 503 &&
-        !is429WithLimitCode &&
-        !isDuplicateReport &&
-        !originalRequest.url?.includes('/auth/session') &&
-        !originalRequest.url?.includes('/auth/get-session')
-      ) {
-        toast.error(message);
+      // No toast for validation errors (handled by forms) or paywall blocks
+      // (handled by the paywall screen).
+      if (status === 422 || status === 402) {
+        return Promise.reject(error);
       }
-    } else if (error.request) {
-      // Only show network error if not a session check
-      if (!originalRequest.url?.includes('/auth/session') && !originalRequest.url?.includes('/auth/get-session')) {
-        toast.error('Network error. Please check your connection.');
+
+      // No toast for a duplicate content report — ReportContentModal renders
+      // its own friendly "Already reported" state instead (server returns 400
+      // for a repeat report by the same user).
+      if (status === 400 && originalRequest.url?.includes('/share/report-content')) {
+        return Promise.reject(error);
       }
+
+      toast.error(messageForResponse(status, data, headers as Record<string, unknown> | undefined));
+    } else {
+      // No response at all: offline, DNS, timeout.
+      toast.error(NETWORK_ERROR_MESSAGE);
     }
 
     return Promise.reject(error);

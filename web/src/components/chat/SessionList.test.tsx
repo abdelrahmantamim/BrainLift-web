@@ -56,20 +56,18 @@ describe('SessionList', () => {
     vi.clearAllMocks();
   });
 
-  it('renders new chat button', () => {
+  it('renders the new conversation button', () => {
     render(<SessionList {...defaultProps} />);
-    
-    const newChatButton = screen.getByText('New Chat');
-    expect(newChatButton).toBeInTheDocument();
+
+    expect(screen.getByRole('button', { name: 'New conversation' })).toBeInTheDocument();
   });
 
-  it('calls onCreateSession when new chat button is clicked', async () => {
+  it('calls onCreateSession when the new conversation button is clicked', async () => {
     const user = userEvent.setup();
     render(<SessionList {...defaultProps} />);
-    
-    const newChatButton = screen.getByText('New Chat');
-    await user.click(newChatButton);
-    
+
+    await user.click(screen.getByRole('button', { name: 'New conversation' }));
+
     expect(mockOnCreateSession).toHaveBeenCalled();
   });
 
@@ -98,7 +96,29 @@ describe('SessionList', () => {
     render(<SessionList {...defaultProps} sessions={[]} />);
     
     expect(screen.getByText('No conversations yet')).toBeInTheDocument();
-    expect(screen.getByText('Start a new chat to begin')).toBeInTheDocument();
+    expect(screen.getByText('Ask the Tutor a question to begin')).toBeInTheDocument();
+  });
+
+  it('shows an inline retry instead of the empty state when the history failed to load', async () => {
+    const user = userEvent.setup();
+    const onRetry = vi.fn();
+    render(<SessionList {...defaultProps} sessions={[]} loadError onRetry={onRetry} />);
+
+    expect(screen.getByTestId('tutor-history-error')).toBeInTheDocument();
+    expect(screen.queryByText('No conversations yet')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /try again/i }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it('selects a conversation from the keyboard', async () => {
+    const user = userEvent.setup();
+    render(<SessionList {...defaultProps} />);
+
+    const sessionItem = screen.getByText('Math Homework Help').closest('div.group') as HTMLElement;
+    sessionItem.focus();
+    await user.keyboard('{Enter}');
+
+    expect(mockOnSelectSession).toHaveBeenCalledWith(mockSessions[0]);
   });
 
   it('calls onSelectSession when session is clicked', async () => {
@@ -115,27 +135,46 @@ describe('SessionList', () => {
     render(<SessionList {...defaultProps} selectedSessionId="2" />);
 
     const selectedSession = screen.getByText('Science Project Discussion').closest('div.group');
-    expect(selectedSession).toHaveClass('bg-pg-teal/20', 'border-pg-teal', 'shadow-clay-teal');
+    expect(selectedSession).toHaveClass('border-pg-teal', 'shadow-clay-teal');
+    expect(selectedSession).toHaveAttribute('aria-current', 'true');
 
     const unselectedSession = screen.getByText('Math Homework Help').closest('div.group');
-    expect(unselectedSession).not.toHaveClass('bg-pg-teal/20');
+    expect(unselectedSession).not.toHaveClass('border-pg-teal');
+    expect(unselectedSession).not.toHaveAttribute('aria-current');
   });
 
-  it('shows delete button on hover', async () => {
+  it('shows the delete button without hovering (touch screens have no hover)', () => {
+    render(<SessionList {...defaultProps} />);
+
+    const deleteButtons = screen.getAllByTestId('tutor-history-delete');
+    expect(deleteButtons).toHaveLength(3);
+    for (const button of deleteButtons) {
+      expect(button.className).not.toMatch(/opacity-0/);
+      expect(button.className).not.toMatch(/group-hover:/);
+      expect(button).toBeEnabled();
+    }
+    expect(screen.getByRole('button', { name: 'Delete conversation: Math Homework Help' })).toBeInTheDocument();
+  });
+
+  it('disables deleting when it is not possible (offline)', () => {
+    render(<SessionList {...defaultProps} canDelete={false} />);
+
+    for (const button of screen.getAllByTestId('tutor-history-delete')) {
+      expect(button).toBeDisabled();
+    }
+  });
+
+  it('closes the confirmation on Escape without deleting', async () => {
     const user = userEvent.setup();
     render(<SessionList {...defaultProps} />);
-    
-    const sessionItem = screen.getByText('Math Homework Help').closest('div.group');
-    
-    // Delete button should have opacity-0 initially
-    const deleteButton = sessionItem!.querySelector('button[title="Delete session"]');
-    expect(deleteButton).toHaveClass('opacity-0');
-    
-    // Hover over session
-    await user.hover(sessionItem!);
-    
-    // Delete button should be visible (opacity-100)
-    expect(deleteButton).toHaveClass('group-hover:opacity-100');
+
+    await user.click(screen.getAllByTestId('tutor-history-delete')[0]);
+    expect(screen.getByText('Delete conversation?')).toBeInTheDocument();
+
+    await user.keyboard('{Escape}');
+
+    expect(screen.queryByText('Delete conversation?')).not.toBeInTheDocument();
+    expect(mockOnDeleteSession).not.toHaveBeenCalled();
   });
 
   it('calls onDeleteSession after confirming deletion', async () => {
@@ -143,13 +182,13 @@ describe('SessionList', () => {
     render(<SessionList {...defaultProps} />);
 
     const sessionItem = screen.getByText('Math Homework Help').closest('div.group');
-    const deleteButton = sessionItem!.querySelector('button[title="Delete session"]');
+    const deleteButton = sessionItem!.querySelector('button[title="Delete conversation"]');
 
     // Clicking the trash icon only opens the confirmation dialog; it does
     // not call onDeleteSession directly.
     await user.click(deleteButton!);
     expect(mockOnDeleteSession).not.toHaveBeenCalled();
-    expect(screen.getByText('Delete Chat?')).toBeInTheDocument();
+    expect(screen.getByText('Delete conversation?')).toBeInTheDocument();
 
     // Confirming in the dialog calls onDeleteSession with the session id.
     const confirmButton = screen.getByRole('button', { name: 'Delete' });
@@ -163,7 +202,7 @@ describe('SessionList', () => {
     render(<SessionList {...defaultProps} />);
 
     const sessionItem = screen.getByText('Math Homework Help').closest('div.group');
-    const deleteButton = sessionItem!.querySelector('button[title="Delete session"]');
+    const deleteButton = sessionItem!.querySelector('button[title="Delete conversation"]');
 
     await user.click(deleteButton!);
     const confirmButton = screen.getByRole('button', { name: 'Delete' });
@@ -173,11 +212,10 @@ describe('SessionList', () => {
     expect(mockOnSelectSession).not.toHaveBeenCalled();
   });
 
-  it('displays untitled chat for sessions without title', () => {
-    render(<SessionList {...defaultProps} />);
-    
-    // The third session has null title
-    expect(screen.getByText('Untitled Chat')).toBeInTheDocument();
+  it('gives a conversation without a title a placeholder name', () => {
+    render(<SessionList {...defaultProps} sessions={[{ ...mockSessions[0], title: '' }]} />);
+
+    expect(screen.getByText('Untitled conversation')).toBeInTheDocument();
   });
 
   it('renders correct icons', () => {

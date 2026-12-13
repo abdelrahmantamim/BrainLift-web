@@ -1,6 +1,8 @@
 import { useLimitModalStore } from '../store/limitModalStore';
 import { trackEvent } from './analytics';
 import api from '../services/api';
+import { getUserItem, setUserItem } from '../lib/userStorage';
+import { registerResettable } from '../store/resetRegistry';
 
 export type LimitType = 'chat' | 'file_upload' | 'flashcard' | 'quiz' | 'export' | 'chart';
 
@@ -34,18 +36,16 @@ let cachedResponse: ServerSubscriptionResponse | null = null;
 let lastFetchTime = 0;
 const CACHE_TTL = 30_000; // 30s
 
-const LOCAL_STORAGE_KEY = 'server_subscription_cache';
+// Stored per user (lib/userStorage.ts): one student's plan and usage must
+// never gate — or unlock — the next student on the same browser.
+const STORAGE_NAME = 'subscription';
 
 /**
  * Persist cached response to localStorage for offline fallback.
  */
 function persistCache() {
   if (cachedResponse) {
-    try {
-      localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(cachedResponse));
-    } catch {
-      /* noop */
-    }
+    setUserItem(STORAGE_NAME, JSON.stringify(cachedResponse));
   }
 }
 
@@ -54,7 +54,7 @@ function persistCache() {
  */
 function loadCacheFromStorage(): ServerSubscriptionResponse | null {
   try {
-    const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
+    const raw = getUserItem(STORAGE_NAME);
     if (raw) return JSON.parse(raw);
   } catch {
     /* noop */
@@ -142,7 +142,9 @@ function normalizeServerResponse(data: RawSubscriptionData): ServerSubscriptionR
  */
 export async function refreshLimits(): Promise<ServerSubscriptionResponse | null> {
   try {
-    const response = await api.get('/user/subscription');
+    // Runs before gated actions and on screen load, never as the thing the
+    // user asked for: a failure falls back to the cache without a toast.
+    const response = await api.get('/user/subscription', { silent: true });
     const data = normalizeServerResponse(response.data);
     cachedResponse = data;
     lastFetchTime = Date.now();
@@ -200,6 +202,9 @@ export function invalidateCache(): void {
   lastFetchTime = 0;
   cachedResponse = null;
 }
+
+// The in-memory copy belongs to whoever was signed in when it was fetched.
+registerResettable(invalidateCache);
 
 /**
  * Proactively check whether an action is allowed under the user's current

@@ -287,8 +287,8 @@ export function rateLimitUploads(req, res, next) {
   next();
 }
 
-// Clean up old tracking data periodically
-setInterval(() => {
+// Clean up old tracking data periodically. unref(): this timer alone must not keep the process alive.
+const uploadTrackingCleanup = setInterval(() => {
   const now = Date.now();
   for (const [userId, uploads] of uploadTracking.entries()) {
     const recentUploads = uploads.filter(timestamp => now - timestamp < UPLOAD_WINDOW);
@@ -299,6 +299,7 @@ setInterval(() => {
     }
   }
 }, UPLOAD_WINDOW);
+uploadTrackingCleanup.unref?.();
 
 export default {
   validateUpload,

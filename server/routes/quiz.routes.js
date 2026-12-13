@@ -1,7 +1,7 @@
 import express from 'express';
 const router = express.Router();
 import { authMiddleware, requireAuth } from '../middleware/auth.middleware.js';
-import { getSupabase } from '../config/services.config.js';
+import { getDb } from '../config/services.config.js';
 import { getModelConfig } from '../utils/modelConfig.js';
 import { generateAIResponse } from '../services/ai/unifiedAIService.js';
 import { getTokenParameter, getTemperature } from '../utils/helpers.js';
@@ -10,10 +10,23 @@ import { detectLanguageWithContext } from '../utils/languageDetection.js';
 import unifiedContentExtractor from '../utils/unifiedContentExtractor.js';
 import contentModerationService from '../services/contentModeration.service.js';
 import { validate } from '../middleware/validate.js';
-import { generateQuizSchema, saveQuizSchema, manualQuizSchema, quizAttemptSchema } from '../schemas/quiz.schemas.js';
+import { generateQuizSchema, saveQuizSchema, manualQuizSchema, quizAttemptSchema, updateQuizSchema } from '../schemas/quiz.schemas.js';
+import { titleFromNotes } from '../schemas/flashcard.schemas.js';
 import { sanitizeCustomInstructions } from '../utils/promptSanitizer.js';
 import { checkSubscriptionLimit } from '../middleware/subscriptionLimits.middleware.js';
 import { parseAndValidateGeneratedQuiz, InvalidGeneratedQuizError } from '../utils/validateGeneratedQuiz.js';
+import { recordQuizAttempt } from '../services/quizAttempt.service.js';
+import { StudyError, fileTextUnavailable, isUnavailable, isUuid, sendStudyError } from '../utils/studyErrors.js';
+import { randomUUID } from 'node:crypto';
+
+// Cached quiz lists of the signed-in user. invalidateCache() substitutes the
+// literal ":userId" (colon included), so the key's own separator is written
+// twice; the single-colon form is kept for a middleware that substitutes
+// "userId" alone.
+const QUIZ_LIST_CACHE = ['quiz', 'quiz:v2', 'quiz:v3'].flatMap((prefix) => [`${prefix}::userId:*`, `${prefix}:userId:*`]);
+
+// Pasted notes beyond this are not sent to the model in one request.
+const MAX_NOTES_PROMPT_CHARS = 50000;
 
 // Auth middleware is already applied at the server level before this router
 // router.use(authMiddleware); // Removed to prevent overriding req.userId
@@ -48,7 +61,7 @@ async function getLanguageInstruction(targetLanguage, detectedLanguage, language
 }
 
 // Generate quiz (invalidates quiz list cache)
-router.post('/generate', validate(generateQuizSchema), checkSubscriptionLimit('quiz'), invalidateCache(['quiz:userId:*', 'quiz:v2:userId:*', 'quiz:v3:userId:*']), async (req, res) => {
+router.post('/generate', validate(generateQuizSchema), checkSubscriptionLimit('quiz'), invalidateCache(QUIZ_LIST_CACHE), async (req, res) => {
   const startTime = Date.now();
   const { type, topic, content, fileIds, questionCount = 10, difficulty = 'medium', customInstructions, languagePreference, detectedLanguage, targetLanguage } = req.body;
   
@@ -96,6 +109,13 @@ router.post('/generate', validate(generateQuizSchema), checkSubscriptionLimit('q
       if (content) {
         prompt += `Additional context: ${content}\n`;
       }
+    } else if (type === 'notes') {
+      // Pasted notes are the source material, exactly like the text of a file.
+      const notesText = content.trim().substring(0, MAX_NOTES_PROMPT_CHARS);
+      if (topic) {
+        prompt += `Topic: ${topic}\n`;
+      }
+      prompt += `Generate questions based ONLY on the following study notes. All questions must be directly answerable from these notes${safeCustomInstructions ? ` AND follow the custom requirements specified above` : ''}:\n\n=== NOTES ===\n${notesText}\n=== END OF NOTES ===\n\nIMPORTANT: Only create questions about the notes above. Do not generate generic questions.${safeCustomInstructions ? ` Remember to follow the requirements specified earlier.` : ''}`;
     } else if (type === 'files' && fileIds && fileIds.length > 0) {
       // Use unified content extractor for consistent processing
       let fileContent = '';
@@ -103,73 +123,95 @@ router.post('/generate', validate(generateQuizSchema), checkSubscriptionLimit('q
       let contentChunks = []; // Collect chunks for better language detection
       
       const dbStartTime = Date.now();
+
+      // Only the signed-in user's own files can be used as a source.
+      const requestedFileIds = [...new Set(fileIds)];
+      if (!requestedFileIds.every(isUuid)) {
+        throw new StudyError(404, 'FILE_NOT_FOUND', 'File not found');
+      }
+      const { data: ownedFiles, error: filesError } = await getDb()
+        .from('files')
+        .select('id, name')
+        .eq('user_id', req.userId)
+        .in('id', requestedFileIds);
+      if (filesError) throw filesError;
+      const fileNameById = new Map((ownedFiles || []).map((file) => [file.id, file.name]));
+      if (requestedFileIds.some((id) => !fileNameById.has(id))) {
+        throw new StudyError(404, 'FILE_NOT_FOUND', 'File not found');
+      }
       
-      // Extract content from each file using unified extractor
-      const extractionPromises = fileIds.map(fileId => 
-        unifiedContentExtractor.extractFileContent(fileId, req.userId, {
-          includeImages: false, // Don't include base64 images for AI
-          includeMetadata: true,
-          purpose: 'quiz'
-        })
-      );
+      // Extract content from each file using unified extractor. A file whose
+      // text cannot be read stops the generation: questions are only ever
+      // written from text that is really in the files.
+      const unreadableFiles = [];
+      const extractedContents = (await Promise.all(requestedFileIds.map(async (fileId) => {
+        try {
+          const extracted = await unifiedContentExtractor.extractFileContent(fileId, req.userId, {
+            includeImages: false, // Don't include base64 images for AI
+            includeMetadata: true,
+            purpose: 'quiz'
+          });
+          const text = extracted?.extractedData?.text;
+          const hasChunks = !Array.isArray(extracted?.chunks) || extracted.chunks.length > 0;
+          if (typeof text !== 'string' || !text.trim() || !hasChunks) {
+            unreadableFiles.push(fileNameById.get(fileId));
+            return null;
+          }
+          return extracted;
+        } catch (extractionError) {
+          if (isUnavailable(extractionError)) throw extractionError;
+          console.error('[Quiz] Could not read file content:', fileId, extractionError?.code || extractionError?.message);
+          unreadableFiles.push(fileNameById.get(fileId));
+          return null;
+        }
+      }))).filter(Boolean);
+      if (unreadableFiles.length > 0) {
+        throw fileTextUnavailable(unreadableFiles);
+      }
+      console.log(`[Quiz] Unified extraction time: ${Date.now() - dbStartTime}ms for ${fileIds.length} files`);
       
-      try {
-        const extractedContents = await Promise.all(extractionPromises);
-        console.log(`[Quiz] Unified extraction time: ${Date.now() - dbStartTime}ms for ${fileIds.length} files`);
+      for (const extracted of extractedContents) {
+        const data = extracted.extractedData;
         
-        for (const extracted of extractedContents) {
-          if (extracted && extracted.extractedData) {
-            const data = extracted.extractedData;
-            
-            // Track detected languages
-            if (data.language && data.language !== 'unknown') {
-              detectedLanguages.push(data.language);
-            }
-            
-            // Collect text chunks for better language detection
-            if (data.text && data.text.length > 50) {
-              // Split text into reasonable chunks (around 200 chars each)
-              const chunkSize = 200;
-              for (let i = 0; i < data.text.length; i += chunkSize) {
-                contentChunks.push(data.text.substring(i, i + chunkSize));
-              }
-            }
-            
-            // Build content using unified extractor's formatted output
-            const context = unifiedContentExtractor.buildAIContext(extracted, 'quiz');
-            fileContent += `\n${context}\n`;
-            
-            console.log(`[Quiz] Added content from ${extracted.fileName}: ${data.text.length} chars, language: ${data.language}`);
+        // Track detected languages
+        if (data.language && data.language !== 'unknown') {
+          detectedLanguages.push(data.language);
+        }
+        
+        // Collect text chunks for better language detection
+        if (data.text && data.text.length > 50) {
+          // Split text into reasonable chunks (around 200 chars each)
+          const chunkSize = 200;
+          for (let i = 0; i < data.text.length; i += chunkSize) {
+            contentChunks.push(data.text.substring(i, i + chunkSize));
           }
         }
         
-        // Handle language detection based on targetLanguage setting
-        if (targetLanguage === 'auto' && contentChunks.length > 0) {
-          // Use chunks for better language detection when auto is selected
-          const { detectLanguageFromChunks } = await import('../utils/languageDetection.js');
-          finalDetectedLanguage = await detectLanguageFromChunks(contentChunks);
-          console.log(`[Quiz] Auto-detected language from ${contentChunks.length} chunks: ${finalDetectedLanguage.name} (${finalDetectedLanguage.confidence})`);
-        } else if (!targetLanguage && !detectedLanguage && detectedLanguages.length > 0) {
-          // Fallback to file-level detection if no chunks or not auto mode
-          const langCounts = detectedLanguages.reduce((acc, lang) => {
-            acc[lang] = (acc[lang] || 0) + 1;
-            return acc;
-          }, {});
-          const mostCommonLang = Object.entries(langCounts).sort((a, b) => b[1] - a[1])[0][0];
-          console.log(`[Quiz] Auto-detected language from files: ${mostCommonLang}`);
-          finalDetectedLanguage = { code: mostCommonLang, name: mostCommonLang };
-        }
-      } catch (error) {
-        console.error('[Quiz] Error extracting file content:', error);
-        // Fallback to simple message
-        fileContent = '\n--- Error extracting file content ---\n';
+        // Build content using unified extractor's formatted output
+        const context = unifiedContentExtractor.buildAIContext(extracted, 'quiz');
+        fileContent += `\n${context}\n`;
+        
+        console.log(`[Quiz] Added content from ${extracted.fileName}: ${data.text.length} chars, language: ${data.language}`);
       }
       
-      if (fileContent) {
-        prompt += `Generate questions based ONLY on the following educational content. All questions must be directly related to this material${safeCustomInstructions ? ` AND follow the custom requirements specified above` : ''}:\n${fileContent}\n\nIMPORTANT: Only create questions about the content provided above. Do not generate generic questions.${safeCustomInstructions ? ` Remember to follow the requirements specified earlier.` : ''}`;
-      } else {
-        prompt += `Generate questions based on the uploaded educational content.\n`;
+      // Handle language detection based on targetLanguage setting
+      if (targetLanguage === 'auto' && contentChunks.length > 0) {
+        // Use chunks for better language detection when auto is selected
+        const { detectLanguageFromChunks } = await import('../utils/languageDetection.js');
+        finalDetectedLanguage = await detectLanguageFromChunks(contentChunks);
+        console.log(`[Quiz] Auto-detected language from ${contentChunks.length} chunks: ${finalDetectedLanguage.name} (${finalDetectedLanguage.confidence})`);
+      } else if (!targetLanguage && !detectedLanguage && detectedLanguages.length > 0) {
+        // Fallback to file-level detection if no chunks or not auto mode
+        const langCounts = detectedLanguages.reduce((acc, lang) => {
+          acc[lang] = (acc[lang] || 0) + 1;
+          return acc;
+        }, {});
+        const mostCommonLang = Object.entries(langCounts).sort((a, b) => b[1] - a[1])[0][0];
+        console.log(`[Quiz] Auto-detected language from files: ${mostCommonLang}`);
+        finalDetectedLanguage = { code: mostCommonLang, name: mostCommonLang };
       }
+      
+      prompt += `Generate questions based ONLY on the following educational content. All questions must be directly related to this material${safeCustomInstructions ? ` AND follow the custom requirements specified above` : ''}:\n${fileContent}\n\nIMPORTANT: Only create questions about the content provided above. Do not generate generic questions.${safeCustomInstructions ? ` Remember to follow the requirements specified earlier.` : ''}`;
     }
     
     prompt += `\nReturn the response as a JSON object with this exact format:
@@ -207,7 +249,7 @@ Make the questions educational and challenging but fair. Ensure correctAnswer is
     
     // Use unified AI service
     try {
-      const languageInstruction = await getLanguageInstruction(targetLanguage, finalDetectedLanguage, languagePreference, type === 'files');
+      const languageInstruction = await getLanguageInstruction(targetLanguage, finalDetectedLanguage, languagePreference, type === 'files' || type === 'notes');
       const systemContent = `You are an expert quiz creator. ${languageInstruction} Only create questions based on information that is explicitly stated in the provided content. Do not invent or assume information not present in the source material. Always respond with valid JSON. Also suggest a descriptive title for the quiz based on the content.${safeCustomInstructions ? `\n\nThe user has provided additional requirements for quiz style: ${safeCustomInstructions}` : ''}`;
       
       const messages = [
@@ -244,7 +286,8 @@ Make the questions educational and challenging but fair. Ensure correctAnswer is
 
     const validated = parseAndValidateGeneratedQuiz(responseText);
     const questions = validated.questions;
-    const quizTitle = validated.title || `Quiz on ${topic || 'Educational Content'}`;
+    const quizTitle = validated.title
+      || `Quiz on ${topic || (type === 'notes' ? titleFromNotes(content, 'Your Notes') : 'Educational Content')}`;
     
     // Don't auto-save - let the client decide when to save
     // This prevents duplicate quizzes when the client calls /save endpoint
@@ -264,125 +307,25 @@ Make the questions educational and challenging but fair. Ensure correctAnswer is
     });
     
   } catch (error) {
-    console.error('Quiz generation error:', error);
+    if (!(error instanceof StudyError)) console.error('Quiz generation error:', error);
+    // Nothing was generated, so the generation this request reserved is given back.
     await req.featureUsage?.release().catch(() => {});
-    res.status(error instanceof InvalidGeneratedQuizError ? 502 : 500).json({
-      error: { message: error instanceof InvalidGeneratedQuizError ? 'We could not create a valid quiz. Please try again.' : 'Failed to generate quiz', code: error.code }
-    });
+    if (error instanceof InvalidGeneratedQuizError) {
+      return res.status(502).json({ error: { message: 'We could not create a valid quiz. Please try again.', code: error.code } });
+    }
+    sendStudyError(res, error, { message: 'Failed to generate quiz' });
   }
 });
 
-if (process.env.NODE_ENV !== 'production') {
-// Debug endpoint to verify quiz exists
-router.get('/debug/:quizId', async (req, res) => {
-  const { quizId } = req.params;
-  const supabase = getSupabase();
-  
-  const { data: quiz, error } = await supabase
-    .from('quizzes')
-    .select('*')
-    .eq('id', quizId)
-    .single();
-    
-  res.json({ 
-    exists: !!quiz,
-    quiz,
-    error,
-    requestingUser: req.userId,
-    ownerMatch: quiz?.user_id === req.userId
-  });
-});
-
-// Get user's quizzes (no cache version for testing)
-router.get('/list-no-cache', async (req, res) => {
-  console.log('[No Cache] Fetching user quizzes for user:', req.userId);
-  
-  try {
-    const supabase = getSupabase();
-    
-    const { data: quizzes, error } = await supabase
-      .from('quizzes')
-      .select(`
-        *,
-        quiz_attempts (
-          score,
-          completed_at
-        )
-      `)
-      .eq('user_id', req.userId)
-      .order('created_at', { ascending: false });
-    
-    if (error) {
-      console.error('[No Cache] Error:', error);
-      return res.status(500).json({ error: { message: 'Failed to fetch quizzes' } });
-    }
-    
-    console.log('[No Cache] Found quizzes:', quizzes?.length || 0);
-    
-    // Transform the data to match frontend expectations
-    const transformedQuizzes = (quizzes || []).map(quiz => {
-      // Calculate attempts data from quiz_attempts array if available
-      let attempts = 0;
-      let bestScore = null;
-      let lastAttempt = null;
-      
-      if (quiz.quiz_attempts && Array.isArray(quiz.quiz_attempts)) {
-        attempts = quiz.quiz_attempts.length;
-        if (attempts > 0) {
-          bestScore = Math.max(...quiz.quiz_attempts.map(a => a.score || 0));
-          const sortedAttempts = quiz.quiz_attempts
-            .filter(a => a.completed_at)
-            .sort((a, b) => new Date(b.completed_at).getTime() - new Date(a.completed_at).getTime());
-          if (sortedAttempts.length > 0) {
-            lastAttempt = sortedAttempts[0].completed_at;
-          }
-        }
-      }
-      
-      return {
-        id: quiz.id,
-        title: quiz.title,
-        description: quiz.description,
-        questionCount: quiz.question_count,
-        createdAt: quiz.created_at,
-        lastAttempt: lastAttempt,
-        bestScore: bestScore,
-        attempts: attempts,
-        tags: quiz.tags || [],
-        category: quiz.category || 'general',
-        difficulty: quiz.difficulty || 'medium'
-      };
-    });
-    
-    // Log a sample to debug caching issues
-    if (transformedQuizzes.length > 0) {
-      console.log('[Quiz List] Sample transformed quiz:', {
-        id: transformedQuizzes[0].id,
-        title: transformedQuizzes[0].title,
-        attempts: transformedQuizzes[0].attempts,
-        bestScore: transformedQuizzes[0].bestScore,
-        tags: transformedQuizzes[0].tags,
-        category: transformedQuizzes[0].category
-      });
-    }
-    
-    res.json({ quizzes: transformedQuizzes });
-  } catch (error) {
-    console.error('[No Cache] Quiz list error:', error);
-    res.status(500).json({ error: { message: 'Internal server error' } });
-  }
-});
-
-}
 // Get user's quizzes
 router.get('/list', cacheMiddleware(cacheConfigs.quizList), async (req, res) => {
   console.log('Fetching user quizzes for user:', req.userId);
   
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Try to use the database function first
-    const { data: quizzes, error } = await supabase
+    const { data: quizzes, error } = await db
       .rpc('get_user_quizzes', { p_user_id: req.userId });
     
     if (error) {
@@ -390,7 +333,7 @@ router.get('/list', cacheMiddleware(cacheConfigs.quizList), async (req, res) => 
     }
     
     // Always do a direct query as well to ensure we get all quizzes
-    const { data: directQuizzes, error: directError } = await supabase
+    const { data: directQuizzes, error: directError } = await db
       .from('quizzes')
       .select(`
         id,
@@ -487,10 +430,10 @@ router.get('/:quizId', async (req, res) => {
   console.log('Fetching quiz:', quizId);
   
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Fetch quiz from database - only allow owner access
-    const { data: quiz, error } = await supabase
+    const { data: quiz, error } = await db
       .from('quizzes')
       .select('id, title, description, questions, question_count, tags, category, difficulty')
       .eq('id', quizId)
@@ -518,14 +461,14 @@ router.get('/:quizId', async (req, res) => {
 });
 
 // Delete quiz
-router.delete('/:quizId', invalidateCache(['quiz:userId:*', 'quiz:v2:userId:*', 'quiz:v3:userId:*']), async (req, res) => {
+router.delete('/:quizId', invalidateCache(QUIZ_LIST_CACHE), async (req, res) => {
   const { quizId } = req.params;
   console.log('Deleting quiz:', quizId);
   
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     
-    const { error } = await supabase
+    const { error } = await db
       .from('quizzes')
       .delete()
       .eq('id', quizId)
@@ -544,13 +487,13 @@ router.delete('/:quizId', invalidateCache(['quiz:userId:*', 'quiz:v2:userId:*', 
 });
 
 // Update quiz
-router.patch('/:quizId', invalidateCache(['quiz:userId:*', 'quiz:v2:userId:*', 'quiz:v3:userId:*']), async (req, res) => {
+router.patch('/:quizId', validate(updateQuizSchema), invalidateCache(QUIZ_LIST_CACHE), async (req, res) => {
   const { quizId } = req.params;
   const { title, description, tags, category, difficulty } = req.body;
   console.log('Updating quiz:', quizId, { title, description, tags, category, difficulty });
   
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     
     const updateData = {};
     if (title !== undefined) updateData.title = title;
@@ -559,9 +502,7 @@ router.patch('/:quizId', invalidateCache(['quiz:userId:*', 'quiz:v2:userId:*', '
     if (category !== undefined) updateData.category = category;
     if (difficulty !== undefined) updateData.difficulty = difficulty;
     
-    console.log('Update data being sent to database:', updateData);
-    
-    const { data: quiz, error } = await supabase
+    const { data: quiz, error } = await db
       .from('quizzes')
       .update(updateData)
       .eq('id', quizId)
@@ -569,101 +510,57 @@ router.patch('/:quizId', invalidateCache(['quiz:userId:*', 'quiz:v2:userId:*', '
       .select('id, title, description, question_count, tags, category, difficulty')
       .single();
     
-    if (error) {
+    if (error || !quiz) {
+      if (isUnavailable(error)) throw error;
+      // No row came back: the quiz does not exist or is someone else's.
+      if (!error || error.code === 'PGRST116' || !isUuid(quizId)) {
+        return res.status(404).json({ error: { message: 'Quiz not found' } });
+      }
       console.error('Error updating quiz:', error);
       return res.status(500).json({ error: { message: 'Failed to update quiz' } });
     }
     
-    console.log('Quiz updated successfully:', quiz);
     res.json({ quiz, message: 'Quiz updated successfully' });
   } catch (error) {
     console.error('Update quiz error:', error);
-    res.status(500).json({ error: { message: 'Internal server error' } });
+    sendStudyError(res, error);
   }
 });
 
 // Save quiz attempt/results (invalidates quiz list cache)
-router.post('/:quizId/attempt', validate(quizAttemptSchema), invalidateCache(['quiz:userId:*', 'quiz:v2:userId:*', 'quiz:v3:userId:*']), async (req, res) => {
+router.post('/:quizId/attempt', validate(quizAttemptSchema), invalidateCache(QUIZ_LIST_CACHE), async (req, res) => {
   const { quizId } = req.params;
-  const { score, totalQuestions, answers, timeSpent, startTime, endTime, quizTitle } = req.body;
-  console.log('Saving quiz attempt:', { quizId, score, totalQuestions });
+  const { attemptId, score, totalQuestions, answers, timeSpent, startTime, endTime } = req.body;
   
   try {
-    const supabase = getSupabase();
-    
-    // Get quiz details if title not provided
-    let title = quizTitle;
-    if (!title) {
-      const { data: quiz } = await supabase
-        .from('quizzes')
-        .select('title')
-        .eq('id', quizId)
-        .single();
-      title = quiz?.title || 'Quiz';
-    }
-    
-    // Save quiz attempt to database
-    const { data: attempt, error } = await supabase
-      .from('quiz_attempts')
-      .insert([{
-        quiz_id: quizId,
-        user_id: req.userId,
-        score: score,
-        total_questions: totalQuestions,
-        answers: answers,
-        time_spent: timeSpent
-      }])
-      .select('id')
-      .single();
-    
-    if (error) {
-      console.error('Error saving quiz attempt:', error);
-      return res.status(500).json({ 
-        error: { message: 'Failed to save quiz results', details: error.message } 
-      });
-    }
-    
-    // Track user activity for the quiz completion
-    try {
-      const correctAnswers = answers?.filter((answer, index) => {
-        // Assuming answers array contains user's selected options
-        // This would need to be adjusted based on your actual quiz structure
-        return answer.isCorrect || false;
-      }).length || Math.round((score / 100) * totalQuestions);
-      
-      // Import the tracking function from stats routes
-      const statsModule = await import('./stats.routes.js');
-      
-      await statsModule.trackUserActivity(supabase, req.userId, {
-        sessionType: 'quiz',
-        contentId: quizId,
-        contentTitle: title,
-        startTime: startTime || new Date(Date.now() - (timeSpent * 1000)).toISOString(),
-        endTime: endTime || new Date().toISOString(),
-        score: score,
-        questionsAnswered: totalQuestions,
-        correctAnswers: correctAnswers,
-        metadata: {
-          quizId,
-          timeSpent,
-          attemptId: attempt.id,
-          difficulty: 'medium' // Could be extracted from quiz data
-        }
-      });
-      
-      console.log('Activity tracked successfully for quiz completion');
-    } catch (trackingError) {
-      console.error('Error tracking quiz activity:', trackingError);
-      // Don't fail the request if tracking fails
-    }
+    // A device that sends its own attemptId can safely repeat the request;
+    // without one every request is a new attempt, as before.
+    const result = await recordQuizAttempt({
+      userId: req.userId,
+      attemptId: attemptId || randomUUID(),
+      quizId,
+      score,
+      totalQuestions,
+      answers,
+      timeSpent,
+      startTime,
+      endTime,
+    });
     
     res.json({
-      attemptId: attempt.id,
-      message: 'Quiz results saved successfully'
+      attemptId: result.attemptId,
+      duplicate: result.duplicate,
+      message: 'Quiz results saved successfully',
+      ...(result.duplicate ? {} : {
+        score: result.score,
+        totalQuestions: result.totalQuestions,
+        correctAnswers: result.correctAnswers,
+        xpAwarded: result.xpAwarded,
+      }),
     });
   } catch (error) {
-    console.error('Quiz attempt save error:', error);
-    res.status(500).json({ error: { message: 'Internal server error' } });
+    if (!(error instanceof StudyError)) console.error('Quiz attempt save error:', error);
+    sendStudyError(res, error, { message: 'Failed to save quiz results' });
   }
 });
 
@@ -673,7 +570,7 @@ router.post('/manual', validate(manualQuizSchema), async (req, res) => {
   console.log('Creating manual quiz:', { title, description, questionCount, tags, category, difficulty });
   
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Validate questions
     if (!questions || !Array.isArray(questions) || questions.length === 0) {
@@ -692,7 +589,7 @@ router.post('/manual', validate(manualQuizSchema), async (req, res) => {
     }));
     
     // Save quiz to database
-    const { data: quiz, error } = await supabase
+    const { data: quiz, error } = await db
       .from('quizzes')
       .insert([{
         user_id: req.userId,
@@ -721,7 +618,7 @@ router.post('/manual', validate(manualQuizSchema), async (req, res) => {
     
     // Update user stats after manual quiz creation
     try {
-      await supabase.rpc('update_user_daily_stats', { p_user_id: req.userId });
+      await db.rpc('update_user_daily_stats', { p_user_id: req.userId });
       console.log('Updated user stats after manual quiz creation');
     } catch (statsError) {
       console.error('Error updating stats after manual quiz creation:', statsError);
@@ -739,12 +636,12 @@ router.post('/manual', validate(manualQuizSchema), async (req, res) => {
 });
 
 // Save quiz endpoint
-router.post('/save', validate(saveQuizSchema), invalidateCache(['quiz:userId:*', 'quiz:v2:userId:*', 'quiz:v3:userId:*']), async (req, res) => {
+router.post('/save', validate(saveQuizSchema), invalidateCache(QUIZ_LIST_CACHE), async (req, res) => {
   const { title, description, questions, source, sourceData, tags, category, difficulty } = req.body;
   console.log('Saving quiz:', { title, questionCount: questions?.length, tags, category, difficulty });
   
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     
     // First, scan the quiz content for moderation
     const quizData = {
@@ -756,7 +653,7 @@ router.post('/save', validate(saveQuizSchema), invalidateCache(['quiz:userId:*',
     const moderationResults = await contentModerationService.scanQuiz(quizData);
     
     // Save quiz to database
-    const { data: quiz, error } = await supabase
+    const { data: quiz, error } = await db
       .from('quizzes')
       .insert([{
         user_id: req.userId,
@@ -792,7 +689,7 @@ router.post('/save', validate(saveQuizSchema), invalidateCache(['quiz:userId:*',
     // Update user stats after quiz creation
     try {
       // Update daily stats to reflect the new quiz
-      await supabase.rpc('update_user_daily_stats', { p_user_id: req.userId });
+      await db.rpc('update_user_daily_stats', { p_user_id: req.userId });
       console.log('Updated user stats after quiz creation');
     } catch (statsError) {
       console.error('Error updating stats after quiz creation:', statsError);

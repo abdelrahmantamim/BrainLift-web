@@ -1,6 +1,7 @@
-import { getSupabase } from '../config/services.config.js';
+import { getDb } from '../config/services.config.js';
 import logger from '../utils/serverLogger.js';
 import { reserveFeatureUsage, finalizeFeatureUsage, releaseFeatureUsage } from '../services/featureUsage.service.js';
+import { isDbUnavailable, respondIfDbUnavailable } from '../db/http.js';
 
 /**
  * Limit periods:
@@ -55,13 +56,19 @@ async function loadLimitsFromDB() {
     return cachedLimits;
   }
   try {
-    const supabase = getSupabase();
-    const { data, error } = await supabase
+    const db = getDb();
+    const { data, error } = await db
       .from('app_config')
       .select('value')
       .eq('key', 'subscription_limits')
       .single();
 
+    if (isDbUnavailable(error)) {
+      // Unreachable database: keep serving the last known limits, and never
+      // cache the built-in defaults as if they were the configured ones.
+      if (cachedLimits) return cachedLimits;
+      throw error;
+    }
     if (error || !data) {
       logger.warn('SubscriptionLimits', 'Failed to load from DB, using defaults');
       cachedLimits = DEFAULT_SUBSCRIPTION_LIMITS;
@@ -71,6 +78,7 @@ async function loadLimitsFromDB() {
     limitsLastFetched = now;
     return cachedLimits;
   } catch (error) {
+    if (isDbUnavailable(error)) throw error;
     logger.error('SubscriptionLimits', 'Error loading limits:', error);
     return cachedLimits || DEFAULT_SUBSCRIPTION_LIMITS;
   }
@@ -96,8 +104,8 @@ function normalizeFeatureConfig(featureConfig, fallbackPeriod = 'daily') {
  */
 export async function updateSubscriptionLimits(newLimits) {
   try {
-    const supabase = getSupabase();
-    const { error } = await supabase
+    const db = getDb();
+    const { error } = await db
       .from('app_config')
       .upsert({ key: 'subscription_limits', value: newLimits, updated_at: new Date().toISOString() });
 
@@ -124,13 +132,15 @@ export const SUBSCRIPTION_LIMITS = DEFAULT_SUBSCRIPTION_LIMITS;
  */
 async function getUserTier(userId) {
   try {
-    const supabase = getSupabase();
-    const { data, error } = await supabase
+    const db = getDb();
+    const { data, error } = await db
       .from('profiles')
       .select('subscription_tier, subscription_end_date')
       .eq('id', userId)
       .single();
 
+    // An unreachable database is not "free tier": the caller answers 503.
+    if (isDbUnavailable(error)) throw error;
     if (error || !data) return 'free';
 
     if (data.subscription_end_date && new Date(data.subscription_end_date) < new Date()) {
@@ -139,6 +149,7 @@ async function getUserTier(userId) {
 
     return data.subscription_tier || 'free';
   } catch (error) {
+    if (isDbUnavailable(error)) throw error;
     logger.error('SubscriptionLimits', 'Failed to get user tier:', error);
     return 'free';
   }
@@ -159,12 +170,13 @@ function getCurrentWeekStart() {
 }
 
 async function getProfileUsageData(userId) {
-  const supabase = getSupabase();
-  const { data, error } = await supabase
+  const db = getDb();
+  const { data, error } = await db
     .from('profiles')
     .select('daily_feature_usage, last_request_date, weekly_feature_usage, week_start_date, lifetime_feature_usage')
     .eq('id', userId)
     .single();
+  if (isDbUnavailable(error)) throw error;
   if (error || !data) return null;
   return data;
 }
@@ -252,8 +264,10 @@ export function checkSubscriptionLimit(featureType) {
       try {
         reservation = await reserveFeatureUsage({ userId, feature: featureType, period, limit });
       } catch (rpcError) {
-        // Preserve the historical fail-open behavior during DB outages and
-        // migration-first rolling deployments.
+        // The database is unreachable: the request cannot succeed either, say so.
+        if (respondIfDbUnavailable(rpcError, res)) return undefined;
+        // Otherwise preserve the historical fail-open behavior (e.g. during
+        // migration-first rolling deployments).
         logger.error('SubscriptionLimits', 'reserve_feature_usage failed:', rpcError);
         req.subscriptionTier = tier;
         return next();
@@ -311,6 +325,7 @@ export function checkSubscriptionLimit(featureType) {
       });
       next();
     } catch (error) {
+      if (respondIfDbUnavailable(error, res)) return undefined;
       logger.error('SubscriptionLimits', `Error checking ${featureType} limit:`, error);
       // Don't block the request on limit check errors
       next();
@@ -325,17 +340,19 @@ export function checkSubscriptionLimit(featureType) {
  */
 export async function getTotalFileCount(userId) {
   try {
-    const supabase = getSupabase();
-    const { count, error } = await supabase
+    const db = getDb();
+    const { count, error } = await db
       .from('files')
       .select('id', { count: 'exact', head: true })
       .eq('user_id', userId);
+    if (isDbUnavailable(error)) throw error;
     if (error) {
       logger.error('SubscriptionLimits', 'Failed to count files:', error);
       return 0;
     }
     return count || 0;
   } catch (error) {
+    if (isDbUnavailable(error)) throw error;
     logger.error('SubscriptionLimits', 'Error counting files:', error);
     return 0;
   }

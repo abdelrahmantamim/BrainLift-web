@@ -1,7 +1,7 @@
 import express from 'express';
 import { requireAdminAuth } from '../middleware/adminAuth.middleware.js';
 import viralEventMonitor from '../services/viralEventMonitor.service.js';
-import { getSupabase } from '../config/services.config.js';
+import { getDb } from '../config/services.config.js';
 import logger from '../utils/serverLogger.js';
 
 const router = express.Router();
@@ -44,9 +44,9 @@ router.get('/history', requireAdminAuth, async (req, res) => {
 router.get('/stats', requireAdminAuth, async (req, res) => {
   try {
     const { days = 30 } = req.query;
-    const supabase = getSupabase();
+    const db = getDb();
     
-    const { data: stats, error } = await supabase
+    const { data: stats, error } = await db
       .rpc('get_viral_event_stats', { p_days: parseInt(days) });
     
     if (error) {

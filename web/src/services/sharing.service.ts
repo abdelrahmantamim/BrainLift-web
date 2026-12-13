@@ -9,10 +9,10 @@ export interface ShareResponse {
   deepLink?: string;
 }
 
-// Raw shape of POST /share/create's response. `shareUrl`/`previewUrl`/
-// `deepLink`/`qrCodeUrl` are server-canonical fields (WP3) that may be
-// absent when talking to an older server — callers must fall back to the
-// per-type URL construction below in that case.
+// Raw shape of POST /share/create's response. The server also returns
+// `shareUrl`/`previewUrl` built from its own configured web host; the links
+// shown to the student are built from this app's origin instead (see
+// `buildShareUrl`), so only `shareId`, `deepLink` and `qrCodeUrl` are used.
 interface ShareCreateApiResponse {
   shareId: string;
   shareUrl?: string;
@@ -31,9 +31,26 @@ export interface ShareOptions {
 // POST /share/track.
 export type ShareTrackEventType = 'view' | 'click' | 'import' | 'share' | 'copy_link' | 'preview';
 
+type ShareContentType = 'quiz' | 'flashcards' | 'message' | 'content';
+
+/**
+ * Where the app is being used right now. Share links are built from it and
+ * never from a fixed host, so a link made on a self-hosted or staging copy
+ * opens that copy, not someone else's site.
+ */
+function appOrigin(): string {
+  return typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '';
+}
+
+export function buildShareUrl(type: ShareContentType, shareId: string): string {
+  return `${appOrigin()}/share/${type}/${encodeURIComponent(shareId)}`;
+}
+
+export function buildSharePreviewUrl(type: ShareContentType, shareId: string): string {
+  return `${appOrigin()}/share/preview/${type}/${encodeURIComponent(shareId)}`;
+}
+
 class SharingService {
-  private readonly baseShareUrl = 'https://getbrainlift.app/share';
-  private readonly basePreviewUrl = 'https://getbrainlift.app/share/preview';
 
   /**
    * Share a quiz
@@ -47,8 +64,8 @@ class SharingService {
 
     return {
       ...data,
-      shareUrl: data.shareUrl ?? `${this.baseShareUrl}/quiz/${data.shareId}`,
-      previewUrl: data.previewUrl ?? `${this.basePreviewUrl}/quiz/${data.shareId}`,
+      shareUrl: buildShareUrl('quiz', data.shareId),
+      previewUrl: buildSharePreviewUrl('quiz', data.shareId),
       qrCodeUrl: data.qrCodeUrl,
     };
   }
@@ -65,8 +82,8 @@ class SharingService {
 
     return {
       ...data,
-      shareUrl: data.shareUrl ?? `${this.baseShareUrl}/flashcards/${data.shareId}`,
-      previewUrl: data.previewUrl ?? `${this.basePreviewUrl}/flashcards/${data.shareId}`,
+      shareUrl: buildShareUrl('flashcards', data.shareId),
+      previewUrl: buildSharePreviewUrl('flashcards', data.shareId),
       qrCodeUrl: data.qrCodeUrl,
     };
   }
@@ -83,8 +100,8 @@ class SharingService {
 
     return {
       ...data,
-      shareUrl: data.shareUrl ?? `${this.baseShareUrl}/message/${data.shareId}`,
-      previewUrl: data.previewUrl,
+      shareUrl: buildShareUrl('message', data.shareId),
+      previewUrl: undefined,
       qrCodeUrl: data.qrCodeUrl,
     };
   }
@@ -103,8 +120,8 @@ class SharingService {
 
     return {
       ...data,
-      shareUrl: data.shareUrl ?? `${this.baseShareUrl}/content/${data.shareId}`,
-      previewUrl: data.previewUrl,
+      shareUrl: buildShareUrl('content', data.shareId),
+      previewUrl: undefined,
       qrCodeUrl: data.qrCodeUrl,
     };
   }
@@ -143,12 +160,17 @@ class SharingService {
     metadata?: Record<string, unknown>
   ): Promise<void> {
     try {
-      await axios.post('/share/track', {
-        shareId,
-        eventType,
-        metadata,
-        platform: 'web',
-      });
+      // Background bookkeeping: a failure must not show the student an error.
+      await axios.post(
+        '/share/track',
+        {
+          shareId,
+          eventType,
+          metadata,
+          platform: 'web',
+        },
+        { silent: true },
+      );
     } catch (error) {
       console.error('[SharingService] Failed to track share event:', error);
       // Don't throw — tracking failures shouldn't break the app

@@ -1,392 +1,129 @@
-export interface Database {
-  public: {
-    Tables: {
-      profiles: {
-        Row: {
-          id: string
-          email: string
-          full_name: string
-          avatar_url: string | null
-          student_type: 'high_school' | 'university' | 'graduate' | 'professional' | 'other' | null
-          subscription_tier: 'free' | 'premium' | 'ultra'
-          subscription_end_date: string | null
-          daily_ai_requests: number
-          monthly_ai_requests: number
-          total_ai_requests: number
-          last_request_date: string
-          last_reset_date: string
-          study_streak: number
-          last_study_date: string | null
-          onboarding_completed: boolean
-          preferences: Record<string, any>
-          created_at: string
-          updated_at: string
-        }
-        Insert: {
-          id: string
-          email: string
-          full_name: string
-          avatar_url?: string | null
-          student_type?: 'high_school' | 'university' | 'graduate' | 'professional' | 'other' | null
-          subscription_tier?: 'free' | 'premium' | 'ultra'
-          subscription_end_date?: string | null
-          daily_ai_requests?: number
-          monthly_ai_requests?: number
-          total_ai_requests?: number
-          last_request_date?: string
-          last_reset_date?: string
-          study_streak?: number
-          last_study_date?: string | null
-          onboarding_completed?: boolean
-          preferences?: Record<string, any>
-          created_at?: string
-          updated_at?: string
-        }
-        Update: {
-          id?: string
-          email?: string
-          full_name?: string
-          avatar_url?: string | null
-          student_type?: 'high_school' | 'university' | 'graduate' | 'professional' | 'other' | null
-          subscription_tier?: 'free' | 'premium' | 'ultra'
-          subscription_end_date?: string | null
-          daily_ai_requests?: number
-          monthly_ai_requests?: number
-          total_ai_requests?: number
-          last_request_date?: string
-          last_reset_date?: string
-          study_streak?: number
-          last_study_date?: string | null
-          onboarding_completed?: boolean
-          preferences?: Record<string, any>
-          created_at?: string
-          updated_at?: string
-        }
-      }
-      study_sessions: {
-        Row: {
-          id: string
-          user_id: string
-          title: string
-          subject: string
-          difficulty_level: 'beginner' | 'intermediate' | 'advanced' | null
-          ai_interactions: number
-          duration_minutes: number
-          start_time: string
-          end_time: string | null
-          status: 'active' | 'paused' | 'completed'
-          goals: string[] | null
-          achievements: string[] | null
-          created_at: string
-        }
-        Insert: {
-          id?: string
-          user_id: string
-          title: string
-          subject: string
-          difficulty_level?: 'beginner' | 'intermediate' | 'advanced' | null
-          ai_interactions?: number
-          duration_minutes?: number
-          start_time?: string
-          end_time?: string | null
-          status?: 'active' | 'paused' | 'completed'
-          goals?: string[] | null
-          achievements?: string[] | null
-          created_at?: string
-        }
-        Update: {
-          id?: string
-          user_id?: string
-          title?: string
-          subject?: string
-          difficulty_level?: 'beginner' | 'intermediate' | 'advanced' | null
-          ai_interactions?: number
-          duration_minutes?: number
-          start_time?: string
-          end_time?: string | null
-          status?: 'active' | 'paused' | 'completed'
-          goals?: string[] | null
-          achievements?: string[] | null
-          created_at?: string
-        }
-      }
-      uploaded_files: {
-        Row: {
-          id: string
-          user_id: string
-          session_id: string | null
-          file_name: string
-          original_name: string
-          file_size: number
-          file_type: string
-          file_path: string
-          thumbnail_path: string | null
-          subject: string | null
-          processing_status: 'pending' | 'processing' | 'completed' | 'failed'
-          extracted_text: string | null
-          summary: string | null
-          key_concepts: string[] | null
-          embeddings: number[] | null
-          metadata: Record<string, any>
-          upload_date: string
-          processed_date: string | null
-        }
-        Insert: {
-          id?: string
-          user_id: string
-          session_id?: string | null
-          file_name: string
-          original_name: string
-          file_size: number
-          file_type: string
-          file_path: string
-          thumbnail_path?: string | null
-          subject?: string | null
-          processing_status?: 'pending' | 'processing' | 'completed' | 'failed'
-          extracted_text?: string | null
-          summary?: string | null
-          key_concepts?: string[] | null
-          embeddings?: number[] | null
-          metadata?: Record<string, any>
-          upload_date?: string
-          processed_date?: string | null
-        }
-        Update: {
-          id?: string
-          user_id?: string
-          session_id?: string | null
-          file_name?: string
-          original_name?: string
-          file_size?: number
-          file_type?: string
-          file_path?: string
-          thumbnail_path?: string | null
-          subject?: string | null
-          processing_status?: 'pending' | 'processing' | 'completed' | 'failed'
-          extracted_text?: string | null
-          summary?: string | null
-          key_concepts?: string[] | null
-          embeddings?: number[] | null
-          metadata?: Record<string, any>
-          upload_date?: string
-          processed_date?: string | null
-        }
-      }
-      chat_conversations: {
-        Row: {
-          id: string
-          user_id: string
-          session_id: string
-          message_id: string
-          role: 'user' | 'assistant'
-          content: string
-          attachments: any[]
-          context_files: string[]
-          tokens_used: number
-          cost_cents: number
-          model_used: string
-          rating: number | null
-          feedback: string | null
-          created_at: string
-        }
-        Insert: {
-          id?: string
-          user_id: string
-          session_id: string
-          message_id: string
-          role: 'user' | 'assistant'
-          content: string
-          attachments?: any[]
-          context_files?: string[]
-          tokens_used?: number
-          cost_cents?: number
-          model_used?: string
-          rating?: number | null
-          feedback?: string | null
-          created_at?: string
-        }
-        Update: {
-          id?: string
-          user_id?: string
-          session_id?: string
-          message_id?: string
-          role?: 'user' | 'assistant'
-          content?: string
-          attachments?: any[]
-          context_files?: string[]
-          tokens_used?: number
-          cost_cents?: number
-          model_used?: string
-          rating?: number | null
-          feedback?: string | null
-          created_at?: string
-        }
-      }
-      subscription_usage: {
-        Row: {
-          user_id: string
-          usage_date: string
-          ai_requests: number
-          tokens_used: number
-          cost_cents: number
-          feature_usage: Record<string, any>
-        }
-        Insert: {
-          user_id: string
-          usage_date?: string
-          ai_requests?: number
-          tokens_used?: number
-          cost_cents?: number
-          feature_usage?: Record<string, any>
-        }
-        Update: {
-          user_id?: string
-          usage_date?: string
-          ai_requests?: number
-          tokens_used?: number
-          cost_cents?: number
-          feature_usage?: Record<string, any>
-        }
-      }
-      achievements: {
-        Row: {
-          id: string
-          user_id: string
-          achievement_type: string
-          achievement_name: string
-          description: string | null
-          icon_name: string | null
-          earned_date: string
-          metadata: Record<string, any>
-        }
-        Insert: {
-          id?: string
-          user_id: string
-          achievement_type: string
-          achievement_name: string
-          description?: string | null
-          icon_name?: string | null
-          earned_date?: string
-          metadata?: Record<string, any>
-        }
-        Update: {
-          id?: string
-          user_id?: string
-          achievement_type?: string
-          achievement_name?: string
-          description?: string | null
-          icon_name?: string | null
-          earned_date?: string
-          metadata?: Record<string, any>
-        }
-      }
-    }
-    Views: {}
-    Functions: {
-      update_daily_usage: {
-        Args: {
-          p_user_id: string
-          p_tokens: number
-        }
-        Returns: void
-      }
-      check_subscription_limits: {
-        Args: {
-          p_user_id: string
-        }
-        Returns: boolean
-      }
-      calculate_study_streak: {
-        Args: {
-          p_user_id: string
-        }
-        Returns: number
-      }
-      search_user_content: {
-        Args: {
-          p_user_id: string
-          p_query: string
-          p_limit?: number
-        }
-        Returns: {
-          file_id: string
-          file_name: string
-          relevance: number
-          summary: string
-          key_concepts: string[]
-        }[]
-      }
-      reset_daily_counters: {
-        Args: {}
-        Returns: void
-      }
-      reset_monthly_counters: {
-        Args: {}
-        Returns: void
-      }
-    }
-    Enums: {
-      student_type: 'high_school' | 'university' | 'graduate' | 'professional' | 'other'
-      subscription_tier: 'free' | 'premium' | 'ultra'
-      difficulty_level: 'beginner' | 'intermediate' | 'advanced'
-      study_status: 'active' | 'paused' | 'completed'
-      processing_status: 'pending' | 'processing' | 'completed' | 'failed'
-      chat_role: 'user' | 'assistant'
-    }
-  }
+// Rows of the PostgreSQL tables as the server reads and writes them
+// (server/db/migrations/0001_baseline.sql). Timestamps and dates are ISO
+// strings, which is how they leave the API; `jsonb` columns are typed as
+// loosely as the code that fills them.
+
+export type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
+export type JsonObject = { [key: string]: Json };
+
+/**
+ * Study level chosen at sign-up, or afterwards for accounts created with
+ * Google or Apple. These are the values the web app writes; the column is
+ * plain text, so rows from before this list existed may hold other strings.
+ */
+export type StudentType = 'elementary' | 'middle_school' | 'high_school' | 'college' | 'adult';
+export const STUDENT_TYPES: readonly StudentType[] = ['elementary', 'middle_school', 'high_school', 'college', 'adult'];
+
+export type SubscriptionTier = 'free' | 'premium' | 'ultra';
+export type UserRole = 'user' | 'admin';
+export type ChatRole = 'user' | 'assistant' | 'system';
+export type FileProcessingStatus = 'processing' | 'completed' | 'failed';
+
+/**
+ * Sign-in table `"user"` (quoted camelCase columns). `id` is the canonical
+ * user id: a UUID string, equal to `profiles.id`.
+ */
+export interface UserRow {
+  id: string;
+  name: string;
+  email: string;
+  emailVerified: boolean;
+  image: string | null;
+  role: UserRole | null;
+  metadata: JsonObject | null;
+  createdAt: string;
+  updatedAt: string;
 }
 
-// Helper types for common operations
-export type Profile = Database['public']['Tables']['profiles']['Row']
-export type ProfileInsert = Database['public']['Tables']['profiles']['Insert']
-export type ProfileUpdate = Database['public']['Tables']['profiles']['Update']
+/** `profiles` — one row per user, keyed by the user's id. */
+export interface ProfileRow {
+  id: string;
+  email: string | null;
+  full_name: string | null;
+  name: string | null;
+  username: string | null;
+  avatar_url: string | null;
+  chat_background_url: string | null;
+  /** Null until the user has chosen a study level. */
+  student_type: StudentType | null;
+  preferences: JsonObject;
+  subscription_tier: SubscriptionTier;
+  subscription_end_date: string | null;
+  is_active: boolean;
+  deleted_at: string | null;
+  last_seen: string | null;
+  last_active_at: string | null;
+  push_token: string | null;
+  daily_ai_requests: number;
+  monthly_ai_requests: number;
+  total_ai_requests: number;
+  last_request_date: string | null;
+  week_start_date: string | null;
+  daily_feature_usage: JsonObject;
+  weekly_feature_usage: JsonObject;
+  lifetime_feature_usage: JsonObject;
+  cumulative_generation_count: number;
+  total_xp: number;
+  current_level: number;
+  level_name: string;
+  study_streak: number;
+  share_quiz_results: boolean;
+  accept_shares_from_anyone: boolean;
+  created_at: string;
+  updated_at: string;
+}
 
-export type StudySession = Database['public']['Tables']['study_sessions']['Row']
-export type StudySessionInsert = Database['public']['Tables']['study_sessions']['Insert']
-export type StudySessionUpdate = Database['public']['Tables']['study_sessions']['Update']
+/** `study_sessions` — a tutor chat session; its messages are `chat_conversations` rows. */
+export interface StudySessionRow {
+  id: string;
+  user_id: string;
+  title: string | null;
+  subject: string | null;
+  created_at: string;
+  updated_at: string;
+}
 
-export type UploadedFile = Database['public']['Tables']['uploaded_files']['Row']
-export type UploadedFileInsert = Database['public']['Tables']['uploaded_files']['Insert']
-export type UploadedFileUpdate = Database['public']['Tables']['uploaded_files']['Update']
+/** `files` — an uploaded study file. Its extracted text lives in `file_chunks`. */
+export interface FileRow {
+  id: string;
+  user_id: string;
+  name: string;
+  size: number | null;
+  /** MIME type. */
+  type: string | null;
+  /** Storage key of the uploaded object; null when only the extracted text was kept. */
+  path: string | null;
+  folder_id: string | null;
+  status: string | null;
+  /** Added by 0006_files_storage.sql. */
+  processing_status: FileProcessingStatus;
+  processing_error: string | null;
+  uploaded_at: string;
+  created_at: string;
+}
 
-export type ChatConversation = Database['public']['Tables']['chat_conversations']['Row']
-export type ChatConversationInsert = Database['public']['Tables']['chat_conversations']['Insert']
-export type ChatConversationUpdate = Database['public']['Tables']['chat_conversations']['Update']
+/** `chat_conversations` — one message of a tutor chat session. */
+export interface ChatConversationRow {
+  id: string;
+  user_id: string;
+  session_id: string | null;
+  message_id: string | null;
+  role: ChatRole;
+  content: string | null;
+  metadata: JsonObject | null;
+  created_at: string;
+}
 
-export type SubscriptionUsage = Database['public']['Tables']['subscription_usage']['Row']
-export type SubscriptionUsageInsert = Database['public']['Tables']['subscription_usage']['Insert']
-export type SubscriptionUsageUpdate = Database['public']['Tables']['subscription_usage']['Update']
-
-export type Achievement = Database['public']['Tables']['achievements']['Row']
-export type AchievementInsert = Database['public']['Tables']['achievements']['Insert']
-export type AchievementUpdate = Database['public']['Tables']['achievements']['Update']
-
-// Enum types
-export type StudentType = Database['public']['Enums']['student_type']
-export type SubscriptionTier = Database['public']['Enums']['subscription_tier']
-export type DifficultyLevel = Database['public']['Enums']['difficulty_level']
-export type StudyStatus = Database['public']['Enums']['study_status']
-export type ProcessingStatus = Database['public']['Enums']['processing_status']
-export type ChatRole = Database['public']['Enums']['chat_role']
-
-// Subscription limits by tier
-export const SUBSCRIPTION_LIMITS = {
-  free: {
-    daily_ai_requests: 10,
-    monthly_ai_requests: 100,
-    max_file_size_mb: 10,
-    max_files_per_month: 20
-  },
-  premium: {
-    daily_ai_requests: 100,
-    monthly_ai_requests: 2000,
-    max_file_size_mb: 50,
-    max_files_per_month: 200
-  },
-  ultra: {
-    daily_ai_requests: 999999,
-    monthly_ai_requests: 999999,
-    max_file_size_mb: 100,
-    max_files_per_month: 999999
-  }
-} as const
+/** `user_achievements` — one row per achievement a user has unlocked. */
+export interface UserAchievementRow {
+  id: string;
+  user_id: string;
+  achievement_type: string;
+  achievement_key: string;
+  achievement_name: string;
+  achievement_description: string | null;
+  icon: string | null;
+  points_awarded: number | null;
+  unlocked_at: string | null;
+  metadata: JsonObject | null;
+}

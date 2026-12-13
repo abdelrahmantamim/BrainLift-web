@@ -1,139 +1,151 @@
-import { createContext, useContext, useState, useEffect, ReactNode } from 'react'
-import { useRouter } from 'next/router'
+import { createContext, useCallback, useContext, useEffect, useState, ReactNode } from 'react'
+import Router from 'next/router'
 import axios from 'axios'
-import Cookies from 'js-cookie'
-
-interface User {
-  id: string
-  email: string
-  name: string
-}
+import {
+  API_URL,
+  AdminUser,
+  bearer,
+  clearAdminSession,
+  getAdminToken,
+  getStoredAdminUser,
+  setUnauthorizedHandler,
+  storeAdminToken,
+  storeAdminUser,
+} from '../lib/api'
+import { UNAVAILABLE_MESSAGE, classifyFailure, failureMessage, installAuthInterceptor } from '../lib/authInterceptor'
 
 interface AuthContextType {
-  user: User | null
+  user: AdminUser | null
   loading: boolean
+  /** Set when the session could not be verified because the server was unreachable. */
+  connectionError: string | null
   login: (email: string, password: string) => Promise<void>
-  logout: () => void
+  logout: () => Promise<void>
   checkAuth: () => Promise<void>
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined)
 
+// Session calls that must never trigger the 401 interceptor (it would recurse) use their own client.
+const authClient = axios.create({ baseURL: API_URL, timeout: 15000 })
+
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [user, setUser] = useState<User | null>(null)
+  const [user, setUser] = useState<AdminUser | null>(null)
   const [loading, setLoading] = useState(true)
-  const router = useRouter()
+  const [connectionError, setConnectionError] = useState<string | null>(null)
 
-  const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api'
-
-  useEffect(() => {
-    checkAuth()
-    
-    // Setup axios interceptor for auto token refresh
-    const interceptor = axios.interceptors.response.use(
-      (response) => response,
-      async (error) => {
-        const originalRequest = error.config
-        
-        if (error.response?.status === 401 && !originalRequest._retry) {
-          originalRequest._retry = true
-          
-          const token = Cookies.get('adminToken')
-          if (token) {
-            try {
-              const refreshResponse = await axios.post(`${API_URL}/admin/auth/refresh`)
-              if (refreshResponse.data.success) {
-                const newToken = refreshResponse.data.token
-                Cookies.set('adminToken', newToken, { expires: 7, sameSite: 'strict', secure: window.location.protocol === 'https:' })
-                axios.defaults.headers.common['Authorization'] = `Bearer ${newToken}`
-                originalRequest.headers['Authorization'] = `Bearer ${newToken}`
-                setUser(refreshResponse.data.user)
-                return axios(originalRequest)
-              }
-            } catch (refreshError) {
-              // Refresh failed
-              logout()
-            }
-          }
-        }
-        
-        return Promise.reject(error)
-      }
-    )
-    
-    // Cleanup interceptor on unmount
-    return () => {
-      axios.interceptors.response.eject(interceptor)
-    }
+  const clearSession = useCallback(() => {
+    clearAdminSession()
+    delete axios.defaults.headers.common['Authorization']
+    setUser(null)
+    setConnectionError(null)
   }, [])
 
-  const checkAuth = async () => {
+  const expireSession = useCallback(() => {
+    clearSession()
+    if (Router.pathname !== '/login') {
+      Router.replace('/login')
+    }
+  }, [clearSession])
+
+  const checkAuth = useCallback(async () => {
+    const token = getAdminToken()
+    if (!token) {
+      setUser(null)
+      setLoading(false)
+      return
+    }
+
+    // Show the dashboard from the cached user straight away; the check below confirms it.
+    const cached = getStoredAdminUser()
+    if (cached) setUser(cached)
+    axios.defaults.headers.common['Authorization'] = `Bearer ${token}`
+
     try {
-      const token = Cookies.get('adminToken')
-      if (!token) {
-        setLoading(false)
+      // Goes through the intercepted instance so an expired token gets one refresh attempt.
+      const response = await axios.get(`${API_URL}/admin/auth/check`, { timeout: 15000 })
+      if (!response.data?.success || !response.data.user) {
+        expireSession()
         return
       }
-
-      // Try to get user from cookie first for faster load
-      const userCookie = Cookies.get('adminUser')
-      if (userCookie) {
-        try {
-          setUser(JSON.parse(userCookie))
-        } catch (e) {
-          // Invalid cookie data
-        }
-      }
-
-      // Set axios defaults for all requests
-      axios.defaults.headers.common['Authorization'] = `Bearer ${token}`
-
-      const response = await axios.get(`${API_URL}/admin/auth/check`)
-
-      if (response.data.success) {
-        setUser(response.data.user)
-        // Update user cookie with fresh data
-        Cookies.set('adminUser', JSON.stringify(response.data.user), { expires: 7, sameSite: 'strict', secure: window.location.protocol === 'https:' })
-      }
+      setUser(response.data.user)
+      storeAdminUser(response.data.user)
+      setConnectionError(null)
     } catch (error) {
-      Cookies.remove('adminToken')
-      Cookies.remove('adminUser')
-      delete axios.defaults.headers.common['Authorization']
+      const kind = classifyFailure(error)
+      if (kind === 'unauthorized' || kind === 'forbidden') {
+        // 403 here means the account is no longer an admin.
+        expireSession()
+      } else {
+        // The server being down says nothing about the session: keep it.
+        setConnectionError(UNAVAILABLE_MESSAGE)
+      }
     } finally {
       setLoading(false)
     }
-  }
+  }, [expireSession])
 
-  const login = async (email: string, password: string) => {
-    try {
-      const response = await axios.post(`${API_URL}/admin/auth/login`, {
-        email,
-        password
-      })
+  useEffect(() => {
+    const eject = installAuthInterceptor(axios, {
+      getToken: getAdminToken,
+      refresh: async (token) => {
+        const response = await authClient.post('/admin/auth/refresh', null, { headers: bearer(token) })
+        const fresh: unknown = response.data?.token
+        if (!response.data?.success || typeof fresh !== 'string' || !fresh) {
+          throw new Error('Refresh was refused')
+        }
+        storeAdminToken(fresh)
+        axios.defaults.headers.common['Authorization'] = `Bearer ${fresh}`
+        if (response.data.user) {
+          storeAdminUser(response.data.user)
+          setUser(response.data.user)
+        }
+        return fresh
+      },
+      onExpired: expireSession,
+    })
+    setUnauthorizedHandler(expireSession)
+    checkAuth()
 
-      const { user, token } = response.data
-      
-      // Store token and user data in cookies
-      Cookies.set('adminToken', token, { expires: 7, sameSite: 'strict', secure: window.location.protocol === 'https:' })
-      Cookies.set('adminUser', JSON.stringify(user), { expires: 7, sameSite: 'strict', secure: window.location.protocol === 'https:' })
-      setUser(user)
-      
-      axios.defaults.headers.common['Authorization'] = `Bearer ${token}`
-    } catch (error: any) {
-      throw new Error(error.response?.data?.error?.message || 'Login failed')
+    return () => {
+      eject()
+      setUnauthorizedHandler(null)
     }
-  }
+  }, [checkAuth, expireSession])
 
-  const logout = () => {
-    Cookies.remove('adminToken')
-    Cookies.remove('adminUser')
-    setUser(null)
-    delete axios.defaults.headers.common['Authorization']
-    router.push('/login')
-  }
+  const login = useCallback(async (email: string, password: string) => {
+    let data: { success?: boolean; token?: string; user?: AdminUser }
+    try {
+      const response = await authClient.post('/admin/auth/login', { email, password })
+      data = response.data
+    } catch (error) {
+      throw new Error(failureMessage(error, 'Login failed'))
+    }
+    if (!data?.token || !data.user) {
+      throw new Error('Login failed')
+    }
+
+    storeAdminToken(data.token)
+    storeAdminUser(data.user)
+    axios.defaults.headers.common['Authorization'] = `Bearer ${data.token}`
+    setConnectionError(null)
+    setUser(data.user)
+  }, [])
+
+  const logout = useCallback(async () => {
+    const token = getAdminToken()
+    if (token) {
+      try {
+        await authClient.post('/admin/auth/logout', null, { headers: bearer(token), timeout: 5000 })
+      } catch {
+        // Signing out must work offline too; the server session then simply expires.
+      }
+    }
+    expireSession()
+  }, [expireSession])
 
   return (
-    <AuthContext.Provider value={{ user, loading, login, logout, checkAuth }}>
+    <AuthContext.Provider value={{ user, loading, connectionError, login, logout, checkAuth }}>
       {children}
     </AuthContext.Provider>
   )

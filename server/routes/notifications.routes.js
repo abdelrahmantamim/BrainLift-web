@@ -10,7 +10,12 @@ import { body, query, validationResult } from 'express-validator';
 
 // Get VAPID public key for web push
 router.get('/vapid-key', (req, res) => {
-  const vapidPublicKey = process.env.VAPID_PUBLIC_KEY || 'BKd0G7BL7zKn7F8OVW5GWQmFPj0LpF5YnMHcG8LnZ0Q2F5R3JqCWV6V1t8LkJpX6QZ9F0M1KvQz2Q3F5R3JqCWV';
+  // No built-in key: a subscription made with a key this server cannot sign
+  // for would never receive anything.
+  const vapidPublicKey = process.env.VAPID_PUBLIC_KEY;
+  if (!vapidPublicKey) {
+    return res.status(503).json({ error: { message: 'Push notifications are not set up on this server.', code: 'PUSH_NOT_CONFIGURED' } });
+  }
   res.json({ publicKey: vapidPublicKey });
 });
 
@@ -191,7 +196,7 @@ router.get('/preferences',
       // The userId here should already be a UUID from syncUser middleware
       const mappedUserId = userId; // Use req.userId which is the UUID
       
-      const { data, error } = await pushNotificationService.supabase
+      const { data, error } = await pushNotificationService.db
         .from('notification_preferences')
         .select('push_enabled, email_enabled, in_app_enabled, quiet_hours_start, quiet_hours_end, quiet_hours_enabled, frequency, categories, enabled, daily_reminder, daily_reminder_time, weekly_summary, achievement_alerts, quiz_reminders, study_streak_reminders, custom_schedules')
         .eq('user_id', mappedUserId)
@@ -299,7 +304,7 @@ router.get('/history',
         
         // Get UUID from email if we have it
         if (req.user?.email) {
-          const { data: profile } = await pushNotificationService.supabase
+          const { data: profile } = await pushNotificationService.db
             .from('profiles')
             .select('id')
             .eq('email', req.user.email)
@@ -308,7 +313,7 @@ router.get('/history',
           if (profile) {
             console.log('[Notifications] Found UUID from email:', profile.id);
             // Use the found UUID for the query
-            const { data, error, count } = await pushNotificationService.supabase
+            const { data, error, count } = await pushNotificationService.db
               .from('notifications')
               .select('*', { count: 'exact' })
               .eq('user_id', profile.id)
@@ -356,7 +361,7 @@ router.get('/history',
       // The userId here should already be a UUID from syncUser middleware
       const mappedUserId = userId; // Use req.userId which is the UUID
       
-      const { data, error, count } = await pushNotificationService.supabase
+      const { data, error, count } = await pushNotificationService.db
         .from('notifications')
         .select('*', { count: 'exact' })
         .eq('user_id', mappedUserId)
@@ -410,7 +415,7 @@ router.post('/:notificationId/read',
       const userId = req.userId;
       const mappedUserId = userId;
 
-      const { error } = await pushNotificationService.supabase
+      const { error } = await pushNotificationService.db
         .from('notification_history')
         .update({ read: true })
         .match({ 
@@ -439,7 +444,7 @@ router.post('/read-all',
       const userId = req.userId;
       const mappedUserId = userId;
 
-      const { error } = await pushNotificationService.supabase
+      const { error } = await pushNotificationService.db
         .from('notification_history')
         .update({ read: true })
         .eq('user_id', mappedUserId)
@@ -590,7 +595,7 @@ router.post('/campaigns',
         status: req.body.scheduled_at ? 'scheduled' : 'draft'
       };
 
-      const { data, error } = await pushNotificationService.supabase
+      const { data, error } = await pushNotificationService.db
         .from('notification_campaigns')
         .insert(campaign)
         .select()
@@ -618,7 +623,7 @@ router.get('/templates',
   requireAdmin,
   async (req, res) => {
     try {
-      const { data, error } = await pushNotificationService.supabase
+      const { data, error } = await pushNotificationService.db
         .from('notification_templates')
         .select('*')
         .eq('is_active', true)
@@ -663,7 +668,7 @@ router.post('/templates',
         created_by: req.admin.id
       };
 
-      const { data, error } = await pushNotificationService.supabase
+      const { data, error } = await pushNotificationService.db
         .from('notification_templates')
         .insert(template)
         .select()
@@ -691,12 +696,12 @@ router.get('/admin/stats',
   async (req, res) => {
     try {
       // Get total users
-      const { count: totalUsers } = await pushNotificationService.supabase
+      const { count: totalUsers } = await pushNotificationService.db
         .from('profiles')
         .select('*', { count: 'exact', head: true });
 
       // Get users with push tokens
-      const { count: usersWithTokens } = await pushNotificationService.supabase
+      const { count: usersWithTokens } = await pushNotificationService.db
         .from('push_tokens')
         .select('*', { count: 'exact', head: true });
 
@@ -704,7 +709,7 @@ router.get('/admin/stats',
       const today = new Date();
       today.setHours(0, 0, 0, 0);
       
-      const { count: notificationsSentToday } = await pushNotificationService.supabase
+      const { count: notificationsSentToday } = await pushNotificationService.db
         .from('notification_history')
         .select('*', { count: 'exact', head: true })
         .gte('sent_at', today.toISOString());
@@ -713,13 +718,13 @@ router.get('/admin/stats',
       const weekAgo = new Date();
       weekAgo.setDate(weekAgo.getDate() - 7);
       
-      const { count: notificationsSentWeek } = await pushNotificationService.supabase
+      const { count: notificationsSentWeek } = await pushNotificationService.db
         .from('notification_history')
         .select('*', { count: 'exact', head: true })
         .gte('sent_at', weekAgo.toISOString());
 
       // Get pending notifications
-      const { count: pendingNotifications } = await pushNotificationService.supabase
+      const { count: pendingNotifications } = await pushNotificationService.db
         .from('scheduled_notifications')
         .select('*', { count: 'exact', head: true })
         .eq('status', 'pending');
@@ -746,7 +751,7 @@ router.get('/admin/templates',
   adminAuthMiddleware,
   async (req, res) => {
     try {
-      const { data: templates, error } = await pushNotificationService.supabase
+      const { data: templates, error } = await pushNotificationService.db
         .from('notification_templates')
         .select('*')
         .order('created_at', { ascending: false });
@@ -791,7 +796,7 @@ router.put('/admin/templates/:id',
         updated_at: new Date().toISOString()
       };
 
-      const { data, error } = await pushNotificationService.supabase
+      const { data, error } = await pushNotificationService.db
         .from('notification_templates')
         .update(updates)
         .eq('id', id)
@@ -821,7 +826,7 @@ router.delete('/admin/templates/:id',
     try {
       const { id } = req.params;
 
-      const { error } = await pushNotificationService.supabase
+      const { error } = await pushNotificationService.db
         .from('notification_templates')
         .delete()
         .eq('id', id);
@@ -847,7 +852,7 @@ router.get('/admin/scheduled',
   adminAuthMiddleware,
   async (req, res) => {
     try {
-      const { data: notifications, error } = await pushNotificationService.supabase
+      const { data: notifications, error } = await pushNotificationService.db
         .from('scheduled_notifications')
         .select('*')
         .order('scheduled_for', { ascending: true });
@@ -875,7 +880,7 @@ router.post('/admin/scheduled/:id/cancel',
     try {
       const { id } = req.params;
 
-      const { data, error } = await pushNotificationService.supabase
+      const { data, error } = await pushNotificationService.db
         .from('scheduled_notifications')
         .update({ status: 'cancelled' })
         .eq('id', id)
@@ -926,7 +931,7 @@ router.post('/admin/send',
       // Convert emails to user IDs if emails are provided
       let finalUserIds = userIds;
       if (userEmails && userEmails.length > 0) {
-        const { data: users, error: userError } = await pushNotificationService.supabase
+        const { data: users, error: userError } = await pushNotificationService.db
           .from('profiles')
           .select('id, email')
           .in('email', userEmails);
@@ -960,7 +965,7 @@ router.post('/admin/send',
 
       // If scheduled for later
       if (scheduledFor) {
-        const { data: scheduled, error } = await pushNotificationService.supabase
+        const { data: scheduled, error } = await pushNotificationService.db
           .from('scheduled_notifications')
           .insert({
             custom_title: title,
@@ -1025,7 +1030,7 @@ router.delete('/clear',
       const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
       
       if (!uuidRegex.test(userId) && req.user?.email) {
-        const { data: profile } = await pushNotificationService.supabase
+        const { data: profile } = await pushNotificationService.db
           .from('profiles')
           .select('id')
           .eq('email', req.user.email)
@@ -1041,7 +1046,7 @@ router.delete('/clear',
       }
       
       // Delete all notifications for this user
-      const { error } = await pushNotificationService.supabase
+      const { error } = await pushNotificationService.db
         .from('notifications')
         .delete()
         .eq('user_id', userUuid);

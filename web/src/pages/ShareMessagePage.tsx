@@ -111,7 +111,7 @@ export const ShareMessagePage: React.FC = () => {
   }
 
   const messages = data.metadata?.messages || [];
-  const conversationTitle = data.metadata?.conversationTitle || data.title || 'AI Chat';
+  const conversationTitle = data.metadata?.conversationTitle || data.title || 'Tutor';
 
   return (
     <div className="min-h-screen bg-gradient-to-b from-purple-50 to-white">

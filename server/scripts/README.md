@@ -1,94 +1,59 @@
-# Chart Testing Scripts
+# Server scripts
 
-This directory contains scripts for testing the chart generation system.
+Command-line tools for the server. Run them from `server/`. The database tools
+read `DATABASE_URL` from the environment or from `server/.env`; `--url <postgres url>`
+overrides it.
 
-## Available Scripts
+## Database
 
-### 1. `testAllCharts.js`
-Runs a comprehensive test of all chart types:
-```bash
-node testAllCharts.js
-```
+| Command | What it does |
+| --- | --- |
+| `npm run db:migrate` | Applies the pending files in `db/migrations/` in order, each in its own transaction, and prints what it applied. Running it again applies nothing. `-- --status` only lists applied and pending files. |
+| `npm run db:rehearse` | Applies the pending files inside one transaction, reports what they would do, and rolls back. Nothing is committed. `-- --json` prints the report as JSON. |
+| `npm run admin:grant -- <email>` | Gives the user with that address the `admin` role and prints the resulting list of admins. The person must already have an account. |
+| `npm run admin:revoke -- <email>` | Takes the `admin` role away and prints the resulting list of admins. |
 
-This will:
-- Generate samples for all 15 chart types using AI
-- Validate the structure of generated JSON
-- Test rendering each chart to images
-- Save results to JSON files
+Exit codes: `0` success (for the rehearsal: the upgrade would succeed), `1` failure
+(a migration failed or would fail, with the file and the error printed; or no such
+user), `2` the database could not be reached.
 
-### 2. `generateChartSamples.js`
-Generates chart data samples using AI:
-```bash
-node generateChartSamples.js
-```
+`db:rehearse` holds the same table locks as the real upgrade while it runs, so
+rehearse against a restored copy or at a quiet time. The full upgrade procedure is in
+`docs/DATABASE_AND_AUTH.md`.
 
-Output: `chartSamples.json`
+`lib/cli.js` is the shared plumbing of these scripts (argument parsing, connecting,
+exit codes).
 
-### 3. `validateChartSamples.js`
-Validates previously generated samples:
-```bash
-node validateChartSamples.js
-```
+## Cache
 
-Input: `chartSamples.json`
-Output: `chartValidationResults.json`
+`node scripts/clear-user-cache.js` removes the cached API responses (`user:*`,
+`api:*`, `quiz:*`, `files:*`, `chat:*`) from Redis. It needs the same Redis settings
+as the server.
 
-### 4. `testSingleChart.js`
-Tests a single chart type with optional custom prompt:
-```bash
-# Using default prompt
-node testSingleChart.js bar
+## Certificates
 
-# Using custom prompt
-node testSingleChart.js line "Create a line chart showing Bitcoin price over last week"
-```
+`node scripts/get-certificate-hash.js <domain>` prints the SHA-256 hash of a host's
+TLS certificate, for certificate pinning in the mobile app.
 
-Available chart types:
-- flow
-- bar
-- line
-- pie
-- mindmap
-- gantt
-- scatter
-- area
-- radar
-- tree
-- network
-- heatmap
-- bubble
-- waterfall
-- sankey
+## Chart samples
 
-## Troubleshooting
+These call the configured AI provider (`OPENAI_API_KEY`) to exercise chart generation.
 
-### Common Issues
+| Command | What it does |
+| --- | --- |
+| `node scripts/testAllCharts.js` | Generates a sample for each of the 15 chart types, validates the JSON and test-renders each chart. |
+| `node scripts/generateChartSamples.js` | Generates the samples only; writes `chartSamples.json`. |
+| `node scripts/validateChartSamples.js` | Validates `chartSamples.json`; writes `chartValidationResults.json`. |
+| `node scripts/testSingleChart.js <type> ["prompt"]` | Tests one chart type, optionally with your own prompt. |
 
-1. **"No JSON code block found"**
-   - AI didn't wrap response in ```json blocks
-   - Check AI prompts in `/server/prompts/chartPrompts.js`
+Chart types: `flow`, `bar`, `line`, `pie`, `mindmap`, `gantt`, `scatter`, `area`,
+`radar`, `tree`, `network`, `heatmap`, `bubble`, `waterfall`, `sankey`.
 
-2. **"Cannot read properties of undefined"**
-   - Chart data structure doesn't match expected format
-   - Check type definitions in `/shared/types/charts.ts`
+If a chart fails:
 
-3. **Rendering fails**
-   - Missing required fields for chart type
-   - Check chart generation service in `/server/services/chartGenerationService.js`
-
-### Quick Fixes
-
-To test if a specific chart type is working:
-```bash
-# Test with default prompt
-node testSingleChart.js scatter
-
-# Test with custom data
-node testSingleChart.js bar "Show sales: Q1 $100k, Q2 $120k, Q3 $110k, Q4 $150k"
-```
-
-To regenerate all samples:
-```bash
-rm chartSamples.json chartValidationResults.json
-node testAllCharts.js
-```
+- "No JSON code block found": the model did not wrap its answer in a `json` block;
+  check the prompts in `prompts/chartPrompts.js`.
+- "Cannot read properties of undefined": the generated data does not match the
+  expected structure; check `shared/types/charts.ts`.
+- Rendering fails: a field required for that chart type is missing; check
+  `services/chartGenerationService.js`.

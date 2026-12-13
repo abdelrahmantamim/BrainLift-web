@@ -11,7 +11,7 @@ function chain() {
   return value;
 }
 
-vi.mock('../config/services.config.js', () => ({ getSupabase: () => ({ from: () => chain() }) }));
+vi.mock('../config/services.config.js', () => ({ getDb: () => ({ from: () => chain() }) }));
 vi.mock('../middleware/auth.middleware.js', () => ({ authMiddleware: (_req, _res, next) => next(), requireAuth: (_req, _res, next) => next() }));
 vi.mock('../middleware/subscriptionLimits.middleware.js', () => ({
   checkSubscriptionLimit: (feature) => (req, res, _next) => {

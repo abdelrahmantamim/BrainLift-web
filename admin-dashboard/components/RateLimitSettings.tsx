@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import axios from 'axios';
+import { API_URL, getAdminToken } from '../lib/api';
 import toast from 'react-hot-toast';
 
 interface RateLimit {
@@ -41,8 +42,6 @@ const RateLimitSettings: React.FC = () => {
     is_active: true
   });
 
-  const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api';
-
   // Format milliseconds to human-readable time
   const formatTime = (ms: number): string => {
     if (ms < 60000) return `${ms / 1000}s`;
@@ -57,10 +56,7 @@ const RateLimitSettings: React.FC = () => {
 
   const fetchRateLimits = async () => {
     try {
-      const token = document.cookie
-        .split('; ')
-        .find(row => row.startsWith('adminToken='))
-        ?.split('=')[1];
+      const token = getAdminToken();
 
       const response = await axios.get(`${API_URL}/admin/rate-limits`, {
         headers: { Authorization: `Bearer ${token}` }
@@ -90,10 +86,7 @@ const RateLimitSettings: React.FC = () => {
 
   const handleUpdate = async () => {
     try {
-      const token = document.cookie
-        .split('; ')
-        .find(row => row.startsWith('adminToken='))
-        ?.split('=')[1];
+      const token = getAdminToken();
 
       await axios.put(
         `${API_URL}/admin/rate-limits/${editingId}`,
@@ -116,10 +109,7 @@ const RateLimitSettings: React.FC = () => {
 
   const handleToggle = async (id: string) => {
     try {
-      const token = document.cookie
-        .split('; ')
-        .find(row => row.startsWith('adminToken='))
-        ?.split('=')[1];
+      const token = getAdminToken();
 
       await axios.patch(
         `${API_URL}/admin/rate-limits/${id}/toggle`,
@@ -139,10 +129,7 @@ const RateLimitSettings: React.FC = () => {
     if (!confirm('Are you sure you want to delete this rate limit?')) return;
 
     try {
-      const token = document.cookie
-        .split('; ')
-        .find(row => row.startsWith('adminToken='))
-        ?.split('=')[1];
+      const token = getAdminToken();
 
       await axios.delete(
         `${API_URL}/admin/rate-limits/${id}`,
@@ -159,10 +146,7 @@ const RateLimitSettings: React.FC = () => {
 
   const handleAdd = async () => {
     try {
-      const token = document.cookie
-        .split('; ')
-        .find(row => row.startsWith('adminToken='))
-        ?.split('=')[1];
+      const token = getAdminToken();
 
       await axios.post(
         `${API_URL}/admin/rate-limits`,
@@ -207,10 +191,7 @@ const RateLimitSettings: React.FC = () => {
     }
     setIsResettingUser(true);
     try {
-      const token = document.cookie
-        .split('; ')
-        .find(row => row.startsWith('adminToken='))
-        ?.split('=')[1];
+      const token = getAdminToken();
 
       const response = await axios.post(
         `${API_URL}/admin/rate-limits/reset-user`,

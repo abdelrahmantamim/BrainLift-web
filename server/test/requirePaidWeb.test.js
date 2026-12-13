@@ -3,7 +3,7 @@ import { describe, it, expect, vi } from 'vitest';
 // Default: a free-tier profile. Individual tests can override by reassigning.
 let profileResult = { data: { subscription_tier: 'free', subscription_end_date: null }, error: null };
 
-const supabaseMock = {
+const dbMock = {
   from: vi.fn(() => {
     const chain = {};
     chain.select = vi.fn(() => chain);
@@ -16,7 +16,7 @@ const supabaseMock = {
     return chain;
   }),
 };
-vi.mock('../config/services.config.js', () => ({ getSupabase: () => supabaseMock }));
+vi.mock('../config/services.config.js', () => ({ getDb: () => dbMock }));
 
 const { requirePaidWeb } = await import('../middleware/requirePaidWeb.middleware.js');
 
@@ -64,7 +64,7 @@ describe('requirePaidWeb — Mobile Safety Invariant', () => {
     expect(out.body?.error?.code).not.toBe('WEB_PAID_ONLY');
   });
 
-  it('web session + supabase error RESULT (non-PGRST116) → 500, not a paywall for a paying user', async () => {
+  it('web session + database error RESULT (non-PGRST116) → 500, not a paywall for a paying user', async () => {
     profileResult = { data: null, error: { code: '57014', message: 'query canceled' } };
     const out = await run({ session: { platform: 'web' }, userId: 'u1', headers: {} });
     expect(out.statusCode).toBe(500);

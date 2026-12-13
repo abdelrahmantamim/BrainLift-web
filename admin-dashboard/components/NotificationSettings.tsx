@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react'
 import axios from 'axios'
 import toast from 'react-hot-toast'
 import Cookies from 'js-cookie'
+import { API_URL } from '../lib/api'
 
 interface NotificationTemplate {
   id: string
@@ -38,8 +39,6 @@ export default function NotificationSettings() {
   const [templates, setTemplates] = useState<NotificationTemplate[]>([])
   const [scheduledNotifications, setScheduledNotifications] = useState<ScheduledNotification[]>([])
   const [activeTab, setActiveTab] = useState<'send' | 'templates' | 'scheduled' | 'stats'>('send')
-  
-  const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api'
   
   // Form states
   const [sendForm, setSendForm] = useState({

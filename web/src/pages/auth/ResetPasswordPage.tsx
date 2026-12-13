@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams, Link } from 'react-router-dom';
 import { Lock, Eye, EyeOff, ChevronLeft, Loader2 } from 'lucide-react';
 import { authService } from '@/services/auth.service';
 import toast from 'react-hot-toast';
+import { describeApiError } from '@/lib/apiErrors';
 import { AuthLayout } from '@/components/auth/AuthLayout';
 
 export const ResetPasswordPage: React.FC = () => {
@@ -44,8 +45,7 @@ export const ResetPasswordPage: React.FC = () => {
       toast.success('Password reset successfully! Please login with your new password.');
       navigate('/auth/login');
     } catch (error: unknown) {
-      const errorData = error as { response?: { data?: { message?: string } } };
-      toast.error(errorData.response?.data?.message || 'Failed to reset password');
+      toast.error(describeApiError(error));
     } finally {
       setIsLoading(false);
     }
@@ -53,7 +53,7 @@ export const ResetPasswordPage: React.FC = () => {
 
   return (
     <AuthLayout>
-      <div className="glass-auth p-8">
+      <div className="glass-auth p-5 sm:p-8">
         <div className="text-center mb-8">
           <h1 className="font-heading text-3xl text-pg-navy mb-2">Reset Password</h1>
           <p className="text-pg-text-secondary">Enter your new password below</p>

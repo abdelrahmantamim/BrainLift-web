@@ -1,9 +1,16 @@
+import type { AxiosRequestConfig } from 'axios';
 import api from './api';
+import { API_BASE_URL, TOKEN_KEY } from '@/config/constants';
 import type { Message, ChatSession, SendMessageRequest } from '@/types/chat.types';
+
+// The Tutor reports its own failures next to the conversation (and keeps what
+// is already loaded on screen), so its requests opt out of the global error
+// toast raised by the response interceptor in api.ts.
+const QUIET: AxiosRequestConfig = { silent: true };
 
 class ChatService {
   async getSessions(): Promise<ChatSession[]> {
-    const response = await api.get<{ conversations: ChatSession[] }>('/chat/history');
+    const response = await api.get<{ conversations: ChatSession[] }>('/chat/history', QUIET);
     // Map server format to frontend format
     return (response.data.conversations || []).map(session => ({
       ...session,
@@ -23,31 +30,31 @@ class ChatService {
     return session;
   }
 
+  /**
+   * Rejects when the conversation cannot be fetched. It must not resolve to
+   * an empty list instead: the caller would replace the messages already on
+   * screen with nothing the moment the connection drops.
+   */
   async getMessages(sessionId: string): Promise<Message[]> {
-    try {
-      const response = await api.get<{
-        conversation?: { messages: unknown[] };
-        messages?: unknown[];
-      }>(`/chat/conversation/${sessionId}`);
+    const response = await api.get<{
+      conversation?: { messages: unknown[] };
+      messages?: unknown[];
+    }>(`/chat/conversation/${sessionId}`, QUIET);
 
-      // Handle both response formats
-      const messages = response.data.messages || response.data.conversation?.messages || [];
+    // Handle both response formats
+    const messages = response.data.messages || response.data.conversation?.messages || [];
 
-      // Map server format to frontend format
-      return messages.map((msg: unknown) => {
-        const msgData = msg as { id?: string; message_id?: string; content: string; role: string; created_at?: string; timestamp?: string };
-        return {
-          id: msgData.id || msgData.message_id || `msg-${Date.now()}-${Math.random()}`,
-          content: msgData.content,
-          role: msgData.role as 'user' | 'assistant',
-          timestamp: msgData.created_at || msgData.timestamp || new Date().toISOString(),
-          sessionId: sessionId,
-        };
-      });
-    } catch {
-      console.error('Error fetching messages');
-      return [];
-    }
+    // Map server format to frontend format
+    return messages.map((msg: unknown, index: number) => {
+      const msgData = msg as { id?: string; message_id?: string; content: string; role: string; created_at?: string; timestamp?: string };
+      return {
+        id: msgData.id || msgData.message_id || `msg-${sessionId}-${index}`,
+        content: msgData.content,
+        role: msgData.role as 'user' | 'assistant',
+        timestamp: msgData.created_at || msgData.timestamp || new Date().toISOString(),
+        sessionId: sessionId,
+      };
+    });
   }
 
   async sendMessage(data: SendMessageRequest): Promise<{ message: Message; conversationId: string }> {
@@ -60,7 +67,7 @@ class ChatService {
       message: data.message,
       conversationId: data.sessionId?.startsWith('temp-') ? undefined : data.sessionId,
       fileContext: data.fileContext,
-    });
+    }, QUIET);
 
     // Transform server response to Message type
     const message: Message = {
@@ -83,7 +90,7 @@ class ChatService {
     const now = new Date().toISOString();
     return {
       id: `temp-${Date.now()}`,
-      title: title || 'New Chat',
+      title: title || 'New conversation',
       created_at: now,
       createdAt: now,
       updated_at: now,
@@ -94,7 +101,7 @@ class ChatService {
   }
 
   async deleteSession(sessionId: string): Promise<void> {
-    await api.delete(`/chat/conversation/${sessionId}`);
+    await api.delete(`/chat/conversation/${sessionId}`, QUIET);
   }
 
   async updateSession(sessionId: string, data: Partial<ChatSession>): Promise<ChatSession> {
@@ -107,19 +114,35 @@ class ChatService {
     data: SendMessageRequest,
     onChunk: (chunk: string) => void,
     onDone: (fullContent: string, conversationId: string) => void,
-    onError: (error: string) => void,
+    onError: (error: string) => void | Promise<void>,
     onRetry?: (attempt: number) => void
   ): Promise<void> {
-    const token = localStorage.getItem('authToken'); // Must match TOKEN_KEY in constants.ts
-    const baseUrl = import.meta.env.VITE_API_URL || 'http://localhost:3001/api';
+    // Same origin, token and cookies as every other request (see api.ts):
+    // fetch is only used here because axios cannot read a streamed body.
+    const token = localStorage.getItem(TOKEN_KEY);
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+
+    let conversationId = data.sessionId || '';
+    let fullContent = '';
+    // Set once the server has said how the reply ended, so a stream that just
+    // stops (connection lost mid-reply) is not left waiting forever.
+    let settled = false;
+
+    const settleEarlyEnd = async (reason: string) => {
+      if (settled) return;
+      settled = true;
+      // Keep the part of the reply that did arrive rather than asking again
+      // (which would send the student's message a second time).
+      if (fullContent) onDone(fullContent, conversationId);
+      else await onError(reason);
+    };
 
     try {
-      const response = await fetch(`${baseUrl}/chat/message/stream`, {
+      const response = await fetch(`${API_BASE_URL}/chat/message/stream`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': token ? `Bearer ${token}` : '',
-        },
+        headers,
+        credentials: 'include',
         body: JSON.stringify({
           message: data.message,
           conversationId: data.sessionId?.startsWith('temp-') ? undefined : data.sessionId,
@@ -128,8 +151,6 @@ class ChatService {
       });
 
       if (!response.ok) {
-        const errorText = await response.text();
-        console.error('[Stream] Request failed:', response.status, errorText);
         throw new Error(`Streaming request failed: ${response.status}`);
       }
 
@@ -140,8 +161,6 @@ class ChatService {
 
       const decoder = new TextDecoder();
       let buffer = '';
-      let conversationId = data.sessionId || '';
-      let fullContent = '';
 
       while (true) {
         const { done, value } = await reader.read();
@@ -154,33 +173,37 @@ class ChatService {
         buffer = lines.pop() || ''; // Keep incomplete line in buffer
 
         for (const line of lines) {
-          if (line.startsWith('data: ')) {
-            try {
-              const eventData = JSON.parse(line.slice(6));
+          if (!line.startsWith('data: ')) continue;
 
-              if (eventData.type === 'session') {
-                conversationId = eventData.conversationId;
-              } else if (eventData.type === 'chunk') {
-                fullContent += eventData.content;
-                onChunk(eventData.content);
-              } else if (eventData.type === 'retry') {
-                // Server is retrying due to empty response - clear content and wait
-                console.log('[Stream] Server retrying, attempt:', eventData.attempt);
-                fullContent = ''; // Reset for new attempt
-                if (onRetry) onRetry(eventData.attempt);
-              } else if (eventData.type === 'done') {
-                onDone(eventData.fullContent || fullContent, conversationId);
-              } else if (eventData.type === 'error') {
-                onError(eventData.message);
-              }
-            } catch {
-              // Skip invalid JSON
-            }
+          let eventData: { type?: string; conversationId?: string; content?: string; attempt?: number; fullContent?: string; message?: string };
+          try {
+            eventData = JSON.parse(line.slice(6));
+          } catch {
+            continue; // Skip invalid JSON
+          }
+
+          if (eventData.type === 'session') {
+            conversationId = eventData.conversationId || conversationId;
+          } else if (eventData.type === 'chunk') {
+            fullContent += eventData.content ?? '';
+            onChunk(eventData.content ?? '');
+          } else if (eventData.type === 'retry') {
+            // Server is retrying due to empty response - clear content and wait
+            fullContent = '';
+            if (onRetry) onRetry(eventData.attempt ?? 0);
+          } else if (eventData.type === 'done') {
+            settled = true;
+            onDone(eventData.fullContent || fullContent, conversationId);
+          } else if (eventData.type === 'error') {
+            settled = true;
+            await onError(eventData.message || 'Streaming failed');
           }
         }
       }
+
+      await settleEarlyEnd('The reply ended early');
     } catch (error) {
-      onError(error instanceof Error ? error.message : 'Streaming failed');
+      await settleEarlyEnd(error instanceof Error ? error.message : 'Streaming failed');
     }
   }
 }

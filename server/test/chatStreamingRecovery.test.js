@@ -17,7 +17,7 @@ function chain(result = { data: null, error: null }) {
 }
 
 vi.mock('../config/services.config.js', () => ({
-  getSupabase: () => ({
+  getDb: () => ({
     rpc: vi.fn().mockResolvedValue({ data: [], error: null }),
     from: vi.fn((table) => table === 'profiles' ? chain({ data: { preferences: {} }, error: null }) : chain()),
   }),

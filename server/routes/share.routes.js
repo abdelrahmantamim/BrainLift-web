@@ -2,8 +2,8 @@ import express from 'express';
 import { authMiddleware, requireAuth } from '../middleware/auth.middleware.js';
 import { requireSessionAdmin } from '../middleware/adminAuth.middleware.js';
 import { requirePaidWeb } from '../middleware/requirePaidWeb.middleware.js';
-import { syncUserToSupabase } from '../middleware/syncUser.middleware.js';
-import { getSupabase } from '../config/services.config.js';
+import { ensureProfile } from '../middleware/syncUser.middleware.js';
+import { getDb } from '../config/services.config.js';
 import { body, query, validationResult } from 'express-validator';
 import { createRequire } from 'module';
 import { invalidateCache } from '../middleware/cache.middleware.js';
@@ -16,7 +16,7 @@ const pushNotificationService = require('../services/pushNotification.service.cj
 const router = express.Router();
 
 // Create a shareable link - Rate limited to prevent spam
-router.post('/create', requireAuth, shareCreationLimiter, syncUserToSupabase, requirePaidWeb, async (req, res) => {
+router.post('/create', requireAuth, shareCreationLimiter, ensureProfile, requirePaidWeb, async (req, res) => {
   try {
     let {
       contentType,
@@ -29,7 +29,7 @@ router.post('/create', requireAuth, shareCreationLimiter, syncUserToSupabase, re
     } = req.body;
     
     const userId = req.userId;
-    const supabase = getSupabase();
+    const db = getDb();
     
     console.log('[Share] Creating share link', { contentType, contentId, userId });
     
@@ -41,7 +41,7 @@ router.post('/create', requireAuth, shareCreationLimiter, syncUserToSupabase, re
       contentExists = true;
       console.log('[Share] Creating share link for temporary content');
     } else if (contentType === 'quiz') {
-      const { data: quiz, error } = await supabase
+      const { data: quiz, error } = await db
         .from('quizzes')
         .select('id, user_id')
         .eq('id', contentId)
@@ -58,7 +58,7 @@ router.post('/create', requireAuth, shareCreationLimiter, syncUserToSupabase, re
       });
       
       // Use service role to bypass RLS
-      const { data: deck, error } = await supabase
+      const { data: deck, error } = await db
         .from('flashcard_decks')
         .select('id, user_id')
         .eq('id', contentId)
@@ -88,7 +88,7 @@ router.post('/create', requireAuth, shareCreationLimiter, syncUserToSupabase, re
       }
     } else if (contentType === 'message') {
       // contentId is the session/conversation ID
-      const { data: session, error: sessionError } = await supabase
+      const { data: session, error: sessionError } = await db
         .from('study_sessions')
         .select('id, user_id, title')
         .eq('id', contentId)
@@ -99,7 +99,7 @@ router.post('/create', requireAuth, shareCreationLimiter, syncUserToSupabase, re
         contentExists = true;
 
         // Fetch all messages in the conversation
-        const { data: messages } = await supabase
+        const { data: messages } = await db
           .from('chat_conversations')
           .select('message_id, role, content, created_at')
           .eq('session_id', contentId)
@@ -139,7 +139,7 @@ router.post('/create', requireAuth, shareCreationLimiter, syncUserToSupabase, re
     
     // Generate unique share ID using the database function with circuit breaker
     const generateShareId = withCircuitBreaker('sharing', async () => {
-      const { data, error } = await supabase.rpc('generate_share_id');
+      const { data, error } = await db.rpc('generate_share_id');
       if (error) throw error;
       return data;
     });
@@ -169,7 +169,7 @@ router.post('/create', requireAuth, shareCreationLimiter, syncUserToSupabase, re
     
     // Create share link with circuit breaker
     const createShareLink = withCircuitBreaker('sharing', async () => {
-      const { data, error } = await supabase
+      const { data, error } = await db
         .from('shareable_links')
         .insert({
           share_id: shareId,
@@ -235,85 +235,12 @@ router.post('/create', requireAuth, shareCreationLimiter, syncUserToSupabase, re
   }
 });
 
-// Test endpoint for creating share links (development only)
-// SECURITY: Protected with auth even in development to prevent abuse
-if (process.env.NODE_ENV !== 'production') {
-  router.post('/test-create', requireAuth, async (req, res) => {
-    try {
-      const {
-        contentType = 'quiz',
-        title = 'Test Content',
-        description = 'This is a test share for Expo Go testing',
-        metadata = { questionCount: 10, difficulty: 'Medium' }
-      } = req.body;
-      
-      const supabase = getSupabase();
-      
-      // Generate share ID
-      const { data: shareIdResult, error: shareIdError } = await supabase
-        .rpc('generate_share_id');
-      
-      if (shareIdError) {
-        console.error('[Share] Failed to generate test share ID:', shareIdError);
-        return res.status(500).json({
-          error: { message: 'Failed to generate share ID' }
-        });
-      }
-      
-      const shareId = shareIdResult;
-      const testUserId = '00000000-0000-0000-0000-000000000000'; // Dummy user ID for testing
-      
-      // Create test share link
-      const { data: shareLink, error: createError } = await supabase
-        .from('shareable_links')
-        .insert({
-          share_id: shareId,
-          user_id: testUserId,
-          content_type: contentType,
-          content_id: `temp_test_${Date.now()}`,
-          title,
-          description,
-          metadata,
-          settings: {
-            requiresAuth: false,
-            expiresIn: 24,
-            maxImports: 100
-          }
-        })
-        .select()
-        .single();
-      
-      if (createError) {
-        console.error('[Share] Failed to create test share link:', createError);
-        return res.status(500).json({
-          error: { message: 'Failed to create test share link' }
-        });
-      }
-      
-      const baseUrl = process.env.APP_URL || `http://localhost:${process.env.PORT || 5001}`;
-      
-      res.json({
-        success: true,
-        shareId: shareLink.share_id,
-        shortUrl: `${baseUrl}/${shareLink.share_id}`,
-        testUrl: `http://YOUR_LOCAL_IP:5001/${shareLink.share_id}`,
-        message: 'Test share link created! Replace YOUR_LOCAL_IP with your actual IP address.'
-      });
-    } catch (error) {
-      console.error('[Share] Test create error:', error);
-      res.status(500).json({
-        error: { message: 'Internal server error' }
-      });
-    }
-  });
-}
-
 // Track share events
 router.post('/track', async (req, res) => {
   try {
     const { shareId, eventType, metadata, platform } = req.body;
     const userId = req.userId; // May be null for anonymous views
-    const supabase = getSupabase();
+    const db = getDb();
 
     // Validate eventType against allowlist
     const ALLOWED_EVENT_TYPES = ['view', 'click', 'import', 'share', 'copy_link', 'preview'];
@@ -326,7 +253,7 @@ router.post('/track', async (req, res) => {
     console.log('[Share] Tracking event', { shareId, eventType, userId });
     
     // Verify share exists and is active
-    const { data: shareLink, error: shareError } = await supabase
+    const { data: shareLink, error: shareError } = await db
       .from('shareable_links')
       .select('id, is_active, expires_at')
       .eq('share_id', shareId)
@@ -353,7 +280,7 @@ router.post('/track', async (req, res) => {
     };
     
     // Create event record
-    const { error: eventError } = await supabase
+    const { error: eventError } = await db
       .from('share_events')
       .insert({
         share_id: shareId,
@@ -372,9 +299,9 @@ router.post('/track', async (req, res) => {
     
     // Update counters for specific events
     if (eventType === 'view') {
-      await supabase.rpc('increment_share_view', { p_share_id: shareId });
+      await db.rpc('increment_share_view', { p_share_id: shareId });
     } else if (eventType === 'import') {
-      await supabase.rpc('increment_share_import', { p_share_id: shareId });
+      await db.rpc('increment_share_import', { p_share_id: shareId });
     }
     
     res.json({ success: true });
@@ -387,16 +314,16 @@ router.post('/track', async (req, res) => {
 });
 
 // Import shared content - Rate limited to prevent abuse
-router.post('/import', requireAuth, shareAccessLimiter, syncUserToSupabase, requirePaidWeb, async (req, res) => {
+router.post('/import', requireAuth, shareAccessLimiter, ensureProfile, requirePaidWeb, async (req, res) => {
   try {
     const { shareId } = req.body;
     const userId = req.userId;
-    const supabase = getSupabase();
+    const db = getDb();
     
     console.log('[Share] Importing content', { shareId, userId });
     
     // Get share details
-    const { data: shareLink, error: shareError } = await supabase
+    const { data: shareLink, error: shareError } = await db
       .from('shareable_links')
       .select('*')
       .eq('share_id', shareId)
@@ -430,7 +357,7 @@ router.post('/import', requireAuth, shareAccessLimiter, syncUserToSupabase, requ
     }
     
     // Check if already imported
-    const { data: existingImport } = await supabase
+    const { data: existingImport } = await db
       .from('imported_content')
       .select('imported_content_id')
       .eq('user_id', userId)
@@ -449,15 +376,15 @@ router.post('/import', requireAuth, shareAccessLimiter, syncUserToSupabase, requ
     let importedContentId;
     
     if (shareLink.content_type === 'quiz') {
-      importedContentId = await importQuiz(shareLink.content_id, userId, supabase);
+      importedContentId = await importQuiz(shareLink.content_id, userId, db);
     } else if (shareLink.content_type === 'flashcards') {
-      importedContentId = await importFlashcards(shareLink.content_id, userId, supabase);
+      importedContentId = await importFlashcards(shareLink.content_id, userId, db);
     } else if (shareLink.content_type === 'message') {
-      importedContentId = await importConversation(shareLink, userId, supabase);
+      importedContentId = await importConversation(shareLink, userId, db);
     }
     
     // Record the import
-    await supabase
+    await db
       .from('imported_content')
       .insert({
         user_id: userId,
@@ -468,7 +395,7 @@ router.post('/import', requireAuth, shareAccessLimiter, syncUserToSupabase, requ
       });
     
     // Track import event
-    await supabase.rpc('increment_share_import', { p_share_id: shareId });
+    await db.rpc('increment_share_import', { p_share_id: shareId });
     
     // Invalidate cache for the user
     await invalidateContentCache(shareLink.content_type, userId, req, res);
@@ -488,11 +415,11 @@ router.post('/import', requireAuth, shareAccessLimiter, syncUserToSupabase, requ
 });
 
 // Import by content ID (manual import)
-router.post('/import-by-id', requireAuth, syncUserToSupabase, requirePaidWeb, async (req, res) => {
+router.post('/import-by-id', requireAuth, ensureProfile, requirePaidWeb, async (req, res) => {
   try {
     const { contentId, contentType } = req.body;
     const userId = req.userId;
-    const supabase = getSupabase();
+    const db = getDb();
     
     console.log('[Share] Manual import by ID', { 
       contentId, 
@@ -521,7 +448,7 @@ router.post('/import-by-id', requireAuth, syncUserToSupabase, requirePaidWeb, as
     
     // Check if this looks like a share ID (10 character alphanumeric)
     if (contentId.length === 10 && /^[a-zA-Z0-9]+$/.test(contentId)) {
-      const { data: link } = await supabase
+      const { data: link } = await db
         .from('shareable_links')
         .select('*')
         .eq('share_id', contentId)
@@ -556,7 +483,7 @@ router.post('/import-by-id', requireAuth, syncUserToSupabase, requirePaidWeb, as
     let originalUserId;
     
     if (contentType === 'quiz') {
-      const { data: quiz, error: quizError } = await supabase
+      const { data: quiz, error: quizError } = await db
         .from('quizzes')
         .select('id, user_id')
         .eq('id', actualContentId)
@@ -578,7 +505,7 @@ router.post('/import-by-id', requireAuth, syncUserToSupabase, requirePaidWeb, as
         if (quiz.user_id !== userId) {
           // If we didn't already find a share link, check if there's one
           if (!shareLink) {
-            const { data: link } = await supabase
+            const { data: link } = await db
               .from('shareable_links')
               .select('id')
               .eq('content_id', actualContentId)
@@ -595,7 +522,7 @@ router.post('/import-by-id', requireAuth, syncUserToSupabase, requirePaidWeb, as
         }
       }
     } else if (contentType === 'flashcards') {
-      const { data: deck, error: deckError } = await supabase
+      const { data: deck, error: deckError } = await db
         .from('flashcard_decks')
         .select('id, user_id')
         .eq('id', actualContentId)
@@ -609,7 +536,7 @@ router.post('/import-by-id', requireAuth, syncUserToSupabase, requirePaidWeb, as
         if (deck.user_id !== userId) {
           // If we didn't already find a share link, check if there's one
           if (!shareLink) {
-            const { data: link } = await supabase
+            const { data: link } = await db
               .from('shareable_links')
               .select('id')
               .eq('content_id', actualContentId)
@@ -641,7 +568,7 @@ router.post('/import-by-id', requireAuth, syncUserToSupabase, requirePaidWeb, as
     }
     
     // Check if already imported
-    const { data: existingImport } = await supabase
+    const { data: existingImport } = await db
       .from('imported_content')
       .select('imported_content_id')
       .eq('user_id', userId)
@@ -662,13 +589,13 @@ router.post('/import-by-id', requireAuth, syncUserToSupabase, requirePaidWeb, as
     let importedContentId;
     
     if (contentType === 'quiz') {
-      importedContentId = await importQuiz(actualContentId, userId, supabase);
+      importedContentId = await importQuiz(actualContentId, userId, db);
     } else if (contentType === 'flashcards') {
-      importedContentId = await importFlashcards(actualContentId, userId, supabase);
+      importedContentId = await importFlashcards(actualContentId, userId, db);
     }
     
     // Record the import (with share_id if available)
-    await supabase
+    await db
       .from('imported_content')
       .insert({
         user_id: userId,
@@ -681,7 +608,7 @@ router.post('/import-by-id', requireAuth, syncUserToSupabase, requirePaidWeb, as
     // If this was imported via share link, track it
     if (shareLink) {
       // Update share link stats
-      await supabase
+      await db
         .from('shareable_links')
         .update({ 
           import_count: shareLink.import_count + 1,
@@ -690,7 +617,7 @@ router.post('/import-by-id', requireAuth, syncUserToSupabase, requirePaidWeb, as
         .eq('id', shareLink.id);
       
       // Track the import in import_tracking for notifications
-      await supabase
+      await db
         .from('import_tracking')
         .insert({
           share_id: shareLink.share_id,
@@ -721,12 +648,12 @@ router.post('/import-by-id', requireAuth, syncUserToSupabase, requirePaidWeb, as
 router.get('/preview/:type/:shareId', shareAccessLimiter, async (req, res) => {
   try {
     const { type, shareId } = req.params;
-    const supabase = getSupabase();
+    const db = getDb();
     
     console.log('[Share] Fetching preview data', { type, shareId });
     
     // Get share link details with user info
-    const { data: shareLink, error: shareError } = await supabase
+    const { data: shareLink, error: shareError } = await db
       .from('shareable_links')
       .select(`
         *,
@@ -754,7 +681,7 @@ router.get('/preview/:type/:shareId', shareAccessLimiter, async (req, res) => {
     
     // Track preview event
     try {
-      await supabase
+      await db
         .from('share_events')
         .insert({
           share_id: shareId,
@@ -798,12 +725,12 @@ router.get('/preview/:type/:shareId', shareAccessLimiter, async (req, res) => {
 router.get('/:shareId', async (req, res) => {
   try {
     const { shareId } = req.params;
-    const supabase = getSupabase();
+    const db = getDb();
     
     console.log('[Share] Fetching share data', { shareId });
     
     // Get share link details
-    const { data: shareLink, error: shareError } = await supabase
+    const { data: shareLink, error: shareError } = await db
       .from('shareable_links')
       .select('*')
       .eq('share_id', shareId)
@@ -819,7 +746,7 @@ router.get('/:shareId', async (req, res) => {
     let creatorName = 'BrainLift User';
     let creatorAvatar = null;
     if (shareLink.user_id) {
-      const { data: profile } = await supabase
+      const { data: profile } = await db
         .from('profiles')
         .select('full_name, avatar_url')
         .eq('id', shareLink.user_id)
@@ -839,7 +766,7 @@ router.get('/:shareId', async (req, res) => {
     
     // Track view event
     try {
-      await supabase
+      await db
         .from('share_events')
         .insert({
           share_id: shareId,
@@ -879,14 +806,14 @@ router.get('/:shareId', async (req, res) => {
 });
 
 // Get all shares for current user
-router.get('/my-shares', requireAuth, syncUserToSupabase, requirePaidWeb, async (req, res) => {
+router.get('/my-shares', requireAuth, ensureProfile, requirePaidWeb, async (req, res) => {
   try {
     const userId = req.userId;
-    const supabase = getSupabase();
+    const db = getDb();
     
     console.log('[Share] Fetching user shares', { userId });
     
-    const { data: shares, error } = await supabase
+    const { data: shares, error } = await db
       .from('shareable_links')
       .select('*')
       .eq('user_id', userId)
@@ -926,15 +853,15 @@ router.get('/my-shares', requireAuth, syncUserToSupabase, requirePaidWeb, async 
 });
 
 // Get daily statistics for a share
-router.get('/:shareId/stats/daily', requireAuth, syncUserToSupabase, async (req, res) => {
+router.get('/:shareId/stats/daily', requireAuth, ensureProfile, async (req, res) => {
   try {
     const { shareId } = req.params;
     const { range = '7d' } = req.query;
     const userId = req.userId;
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Verify ownership
-    const { data: shareLink, error: shareError } = await supabase
+    const { data: shareLink, error: shareError } = await db
       .from('shareable_links')
       .select('user_id')
       .eq('share_id', shareId)
@@ -978,15 +905,15 @@ router.get('/:shareId/stats/daily', requireAuth, syncUserToSupabase, async (req,
 });
 
 // Get recent events for a share
-router.get('/:shareId/events', requireAuth, syncUserToSupabase, async (req, res) => {
+router.get('/:shareId/events', requireAuth, ensureProfile, async (req, res) => {
   try {
     const { shareId } = req.params;
     const { limit = 10 } = req.query;
     const userId = req.userId;
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Verify ownership
-    const { data: shareLink, error: shareError } = await supabase
+    const { data: shareLink, error: shareError } = await db
       .from('shareable_links')
       .select('user_id')
       .eq('share_id', shareId)
@@ -999,7 +926,7 @@ router.get('/:shareId/events', requireAuth, syncUserToSupabase, async (req, res)
     }
     
     // Get recent events
-    const { data: events, error: eventsError } = await supabase
+    const { data: events, error: eventsError } = await db
       .from('share_events')
       .select('event_type, created_at, device_info')
       .eq('share_id', shareId)
@@ -1030,14 +957,14 @@ router.get('/:shareId/events', requireAuth, syncUserToSupabase, async (req, res)
 });
 
 // Get share statistics
-router.get('/:shareId/stats', requireAuth, syncUserToSupabase, async (req, res) => {
+router.get('/:shareId/stats', requireAuth, ensureProfile, async (req, res) => {
   try {
     const { shareId } = req.params;
     const userId = req.userId;
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Verify ownership
-    const { data: shareLink, error: shareError } = await supabase
+    const { data: shareLink, error: shareError } = await db
       .from('shareable_links')
       .select('user_id')
       .eq('share_id', shareId)
@@ -1050,7 +977,7 @@ router.get('/:shareId/stats', requireAuth, syncUserToSupabase, async (req, res) 
     }
     
     // Get analytics
-    const { data: analytics, error: analyticsError } = await supabase
+    const { data: analytics, error: analyticsError } = await db
       .from('share_analytics')
       .select('*')
       .eq('share_id', shareId)
@@ -1064,13 +991,21 @@ router.get('/:shareId/stats', requireAuth, syncUserToSupabase, async (req, res) 
     }
     
     // Get top referrers
-    const { data: referrers } = await supabase
+    const { data: referrerRows } = await db
       .from('share_events')
-      .select('referrer, count')
+      .select('referrer')
       .eq('share_id', shareId)
       .not('referrer', 'is', null)
-      .order('count', { ascending: false })
-      .limit(5);
+      .order('created_at', { ascending: false })
+      .limit(1000);
+    const referrerCounts = new Map();
+    for (const row of referrerRows || []) {
+      referrerCounts.set(row.referrer, (referrerCounts.get(row.referrer) || 0) + 1);
+    }
+    const referrers = [...referrerCounts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5)
+      .map(([referrer]) => ({ referrer }));
     
     res.json({
       viewCount: analytics.view_count,
@@ -1088,13 +1023,13 @@ router.get('/:shareId/stats', requireAuth, syncUserToSupabase, async (req, res) 
 });
 
 // Check if content was imported
-router.get('/check-import', requireAuth, syncUserToSupabase, async (req, res) => {
+router.get('/check-import', requireAuth, ensureProfile, async (req, res) => {
   try {
     const { contentId, contentType } = req.query;
     const userId = req.userId;
-    const supabase = getSupabase();
+    const db = getDb();
     
-    const { data: importRecord } = await supabase
+    const { data: importRecord } = await db
       .from('imported_content')
       .select('imported_content_id')
       .eq('user_id', userId)
@@ -1132,7 +1067,7 @@ async function invalidateContentCache(contentType, userId, req, res) {
   console.log(`[Share] Invalidated cache for ${contentType} user ${userId}`);
 }
 
-async function importQuiz(originalQuizId, userId, supabase) {
+async function importQuiz(originalQuizId, userId, db) {
   console.log('[importQuiz] Starting import:', { originalQuizId, userId });
   
   // Handle temporary quiz imports for testing
@@ -1140,7 +1075,7 @@ async function importQuiz(originalQuizId, userId, supabase) {
     console.log('[Share] Importing temporary quiz for testing');
     
     // Create a sample quiz for testing
-    const { data: newQuiz, error: createError } = await supabase
+    const { data: newQuiz, error: createError } = await db
       .from('quizzes')
       .insert({
         user_id: userId,
@@ -1176,7 +1111,7 @@ async function importQuiz(originalQuizId, userId, supabase) {
     ];
     
     // Update the quiz with questions
-    const { error: updateError } = await supabase
+    const { error: updateError } = await db
       .from('quizzes')
       .update({
         questions: sampleQuestions,
@@ -1193,7 +1128,7 @@ async function importQuiz(originalQuizId, userId, supabase) {
   }
   
   // Get original quiz
-  const { data: originalQuiz, error: quizError } = await supabase
+  const { data: originalQuiz, error: quizError } = await db
     .from('quizzes')
     .select('*')
     .eq('id', originalQuizId)
@@ -1205,7 +1140,7 @@ async function importQuiz(originalQuizId, userId, supabase) {
   }
   
   // Create new quiz with questions copied
-  const { data: newQuiz, error: createError } = await supabase
+  const { data: newQuiz, error: createError } = await db
     .from('quizzes')
     .insert({
       user_id: userId,
@@ -1236,7 +1171,7 @@ async function importQuiz(originalQuizId, userId, supabase) {
   });
   
   // Verify the quiz was created
-  const { data: verifyQuiz } = await supabase
+  const { data: verifyQuiz } = await db
     .from('quizzes')
     .select('id, user_id, title')
     .eq('id', newQuiz.id)
@@ -1247,9 +1182,9 @@ async function importQuiz(originalQuizId, userId, supabase) {
   return newQuiz.id;
 }
 
-async function importFlashcards(originalDeckId, userId, supabase) {
+async function importFlashcards(originalDeckId, userId, db) {
   // Get original deck
-  const { data: originalDeck, error: deckError } = await supabase
+  const { data: originalDeck, error: deckError } = await db
     .from('flashcard_decks')
     .select('*')
     .eq('id', originalDeckId)
@@ -1261,7 +1196,7 @@ async function importFlashcards(originalDeckId, userId, supabase) {
   }
   
   // Get original flashcards
-  const { data: originalCards, error: cardsError } = await supabase
+  const { data: originalCards, error: cardsError } = await db
     .from('flashcards')
     .select('*')
     .eq('deck_id', originalDeckId);
@@ -1272,7 +1207,7 @@ async function importFlashcards(originalDeckId, userId, supabase) {
   }
   
   // Create new deck
-  const { data: newDeck, error: createError } = await supabase
+  const { data: newDeck, error: createError } = await db
     .from('flashcard_decks')
     .insert({
       user_id: userId,
@@ -1301,7 +1236,7 @@ async function importFlashcards(originalDeckId, userId, supabase) {
       next_due: new Date().toISOString()
     }));
     
-    const { error: insertError } = await supabase
+    const { error: insertError } = await db
       .from('flashcards')
       .insert(newCards);
     
@@ -1314,7 +1249,7 @@ async function importFlashcards(originalDeckId, userId, supabase) {
   return newDeck.id;
 }
 
-async function importConversation(shareLink, userId, supabase) {
+async function importConversation(shareLink, userId, db) {
   const messages = shareLink.metadata?.messages || [];
   const title = shareLink.metadata?.conversationTitle || shareLink.title || 'Imported Chat';
 
@@ -1323,7 +1258,7 @@ async function importConversation(shareLink, userId, supabase) {
   }
 
   // Create a new study session (conversation) for the importing user
-  const { data: newSession, error: sessionError } = await supabase
+  const { data: newSession, error: sessionError } = await db
     .from('study_sessions')
     .insert({
       user_id: userId,
@@ -1348,7 +1283,7 @@ async function importConversation(shareLink, userId, supabase) {
     created_at: msg.timestamp || new Date().toISOString(),
   }));
 
-  const { error: insertError } = await supabase
+  const { error: insertError } = await db
     .from('chat_conversations')
     .insert(newMessages);
 
@@ -1363,7 +1298,7 @@ async function importConversation(shareLink, userId, supabase) {
 // Send share to friend via email
 router.post('/send-to-friend',
   requireAuth,
-  syncUserToSupabase,
+  ensureProfile,
   requirePaidWeb,
   [
     body('shareId').notEmpty().custom((value) => {
@@ -1387,7 +1322,7 @@ router.post('/send-to-friend',
       const { shareId, shareType, recipientEmail, title } = req.body;
       const senderId = req.userId;
       const senderName = req.user?.full_name || req.user?.email || 'BrainLift User';
-      const supabase = getSupabase();
+      const db = getDb();
 
       // Skip block check for now - can be implemented later if needed
 
@@ -1398,7 +1333,7 @@ router.post('/send-to-friend',
       // Old per-sender check kept for reference but commented out:
       /*
       const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
-      const { data: recentShares, count } = await supabase
+      const { data: recentShares, count } = await db
         .from('share_tracking')
         .select('*', { count: 'exact' })
         .eq('sender_id', senderId)
@@ -1418,7 +1353,7 @@ router.post('/send-to-friend',
       */
 
       // Track the share
-      await supabase
+      await db
         .from('share_tracking')
         .insert({
           sender_id: senderId,
@@ -1432,7 +1367,7 @@ router.post('/send-to-friend',
       let alreadyImported = false;
 
       // Get recipient user
-      const { data: recipient } = await supabase
+      const { data: recipient } = await db
         .from('profiles')
         .select('id, email')
         .eq('email', recipientEmail)
@@ -1440,7 +1375,7 @@ router.post('/send-to-friend',
 
       if (recipient) {
         // Get the shareable link details to get the content ID
-        const { data: shareLink, error: shareLinkError } = await supabase
+        const { data: shareLink, error: shareLinkError } = await db
           .from('shareable_links')
           .select('*')
           .eq('share_id', shareId)
@@ -1458,7 +1393,7 @@ router.post('/send-to-friend',
         const normalizedShareType = shareType === 'flashcard' ? 'flashcards' : shareType;
 
         // Check if the recipient has already imported this content
-        const { data: existingImport } = await supabase
+        const { data: existingImport } = await db
           .from('imported_content')
           .select('imported_content_id')
           .eq('user_id', recipient.id)
@@ -1485,16 +1420,16 @@ router.post('/send-to-friend',
 
             if (normalizedShareType === 'quiz') {
               console.log('[Share] Importing quiz for recipient...');
-              importedContentId = await importQuiz(shareLink.content_id, recipient.id, supabase);
+              importedContentId = await importQuiz(shareLink.content_id, recipient.id, db);
               console.log('[Share] Quiz imported successfully with ID:', importedContentId);
             } else if (normalizedShareType === 'flashcards') {
               console.log('[Share] Importing flashcards for recipient...');
-              importedContentId = await importFlashcards(shareLink.content_id, recipient.id, supabase);
+              importedContentId = await importFlashcards(shareLink.content_id, recipient.id, db);
               console.log('[Share] Flashcards imported successfully with ID:', importedContentId);
             }
 
             // Record the import
-            await supabase
+            await db
               .from('imported_content')
               .insert({
                 user_id: recipient.id,
@@ -1505,10 +1440,10 @@ router.post('/send-to-friend',
               });
 
             // Track import event
-            await supabase.rpc('increment_share_import', { p_share_id: shareId });
+            await db.rpc('increment_share_import', { p_share_id: shareId });
 
             // Also track in import_tracking for notifications
-            await supabase
+            await db
               .from('import_tracking')
               .insert({
                 share_id: shareId,
@@ -1575,7 +1510,7 @@ router.post('/send-to-friend',
         });
 
         // Mark notification as sent
-        await supabase
+        await db
           .from('share_tracking')
           .update({ 
             notification_sent: true,
@@ -1608,7 +1543,7 @@ router.post('/send-to-friend',
 // Track when content is imported
 router.post('/track-import',
   requireAuth,
-  syncUserToSupabase,
+  ensureProfile,
   [
     body('shareId').notEmpty().isUUID(),
     body('shareType').isIn(['quiz', 'flashcard', 'flashcards']),
@@ -1618,10 +1553,10 @@ router.post('/track-import',
     try {
       const { shareId, shareType, senderId } = req.body;
       const userId = req.userId;
-      const supabase = getSupabase();
+      const db = getDb();
 
       // Check if already imported
-      const { data: existing } = await supabase
+      const { data: existing } = await db
         .from('import_tracking')
         .select('id')
         .eq('user_id', userId)
@@ -1631,7 +1566,7 @@ router.post('/track-import',
 
       if (!existing) {
         // Track the import
-        await supabase
+        await db
           .from('import_tracking')
           .insert({
             user_id: userId,
@@ -1643,7 +1578,7 @@ router.post('/track-import',
 
         // If sender is known, notify them
         if (senderId) {
-          const { data: sender } = await supabase
+          const { data: sender } = await db
             .from('profiles')
             .select('email')
             .eq('id', senderId)
@@ -1679,7 +1614,7 @@ router.post('/track-import',
 // Track when quiz is taken
 router.post('/track-quiz-taken',
   requireAuth,
-  syncUserToSupabase,
+  ensureProfile,
   [
     body('shareId').notEmpty().isUUID(),
     body('score').optional().isInt({ min: 0, max: 100 })
@@ -1688,10 +1623,10 @@ router.post('/track-quiz-taken',
     try {
       const { shareId, score } = req.body;
       const userId = req.userId;
-      const supabase = getSupabase();
+      const db = getDb();
 
       // Update import tracking
-      const { data: importRecord } = await supabase
+      const { data: importRecord } = await db
         .from('import_tracking')
         .select('*, profiles!import_tracking_sender_id_fkey(email, share_quiz_results)')
         .eq('user_id', userId)
@@ -1701,7 +1636,7 @@ router.post('/track-quiz-taken',
 
       if (importRecord && !importRecord.quiz_taken) {
         // Mark quiz as taken
-        await supabase
+        await db
           .from('import_tracking')
           .update({
             quiz_taken: true,
@@ -1747,7 +1682,7 @@ router.post('/track-quiz-taken',
 // Respond to spam confirmation
 router.post('/spam-confirmation',
   requireAuth,
-  syncUserToSupabase,
+  ensureProfile,
   [
     body('confirmationId').notEmpty().isUUID(),
     body('action').isIn(['confirm', 'reject'])
@@ -1756,10 +1691,10 @@ router.post('/spam-confirmation',
     try {
       const { confirmationId, action } = req.body;
       const userId = req.userId;
-      const supabase = getSupabase();
+      const db = getDb();
 
       // Get confirmation details
-      const { data: confirmation } = await supabase
+      const { data: confirmation } = await db
         .from('spam_confirmations')
         .select('*, profiles!spam_confirmations_sender_id_fkey(email, name)')
         .eq('id', confirmationId)
@@ -1775,7 +1710,7 @@ router.post('/spam-confirmation',
       }
 
       // Update confirmation status
-      await supabase
+      await db
         .from('spam_confirmations')
         .update({
           status: action === 'confirm' ? 'confirmed' : 'rejected',
@@ -1785,15 +1720,13 @@ router.post('/spam-confirmation',
 
       if (action === 'reject') {
         // Block the sender
-        await supabase
+        await db
           .from('user_blocklist')
-          .insert({
+          .upsert({
             user_id: userId,
             blocked_user_id: confirmation.sender_id,
             reason: 'Spam confirmation rejected'
-          })
-          .onConflict('user_id,blocked_user_id')
-          .merge();
+          }, { onConflict: 'user_id,blocked_user_id' });
 
         // Notify sender they've been blocked
         await pushNotificationService.sendToUser(confirmation.sender_id, {
@@ -1861,7 +1794,7 @@ router.get('/admin/recipient-stats/:email',
 // Report abusive content
 router.post('/report-content',
   requireAuth,
-  syncUserToSupabase,
+  ensureProfile,
   [
     body('shareId').notEmpty().custom((value) => {
       // Accept either UUID or 10-character share ID
@@ -1881,10 +1814,10 @@ router.post('/report-content',
       
       const { shareId, reason, details } = req.body;
       const reporterId = req.userId;
-      const supabase = getSupabase();
+      const db = getDb();
       
       // Check if this user has already reported this content
-      const { data: existingReport } = await supabase
+      const { data: existingReport } = await db
         .from('content_reports')
         .select('id')
         .eq('share_id', shareId)
@@ -1900,7 +1833,7 @@ router.post('/report-content',
       }
       
       // Create the report
-      const { data: report, error: reportError } = await supabase
+      const { data: report, error: reportError } = await db
         .from('content_reports')
         .insert({
           share_id: shareId,
@@ -1920,7 +1853,7 @@ router.post('/report-content',
       }
       
       // Get the report count for this share
-      const { data: reportCount } = await supabase
+      const { data: reportCount } = await db
         .rpc('get_share_report_count', { p_share_id: shareId });
         
       console.log(`[Share] Content reported - Share: ${shareId}, Reports: ${reportCount}, Reason: ${reason}`);
@@ -1928,7 +1861,7 @@ router.post('/report-content',
       // Auto-suspend after threshold (5 reports)
       const SUSPENSION_THRESHOLD = 5;
       if (reportCount >= SUSPENSION_THRESHOLD) {
-        const { error: suspendError } = await supabase
+        const { error: suspendError } = await db
           .from('shareable_links')
           .update({ 
             is_active: false, 
@@ -1941,7 +1874,7 @@ router.post('/report-content',
           console.log(`[Share] Auto-suspended share ${shareId} after ${reportCount} reports`);
           
           // Get share owner to notify them
-          const { data: share } = await supabase
+          const { data: share } = await db
             .from('shareable_links')
             .select('user_id, title')
             .eq('share_id', shareId)
@@ -1982,13 +1915,13 @@ router.post('/report-content',
 // Get user's content reports
 router.get('/my-reports',
   requireAuth,
-  syncUserToSupabase,
+  ensureProfile,
   async (req, res) => {
     try {
       const userId = req.userId;
-      const supabase = getSupabase();
+      const db = getDb();
       
-      const { data: reports, error } = await supabase
+      const { data: reports, error } = await db
         .from('content_reports')
         .select(`
           id,
@@ -2036,9 +1969,9 @@ router.get('/admin/reports',
   async (req, res) => {
     try {
       const { status = 'pending' } = req.query;
-      const supabase = getSupabase();
+      const db = getDb();
       
-      const { data: reports, error } = await supabase
+      const { data: reports, error } = await db
         .from('content_reports')
         .select(`
           *,
@@ -2063,7 +1996,7 @@ router.get('/admin/reports',
       }
       
       // Get report counts per share
-      const { data: reportCounts } = await supabase
+      const { data: reportCounts } = await db
         .from('share_report_counts')
         .select('*');
         
@@ -2110,10 +2043,10 @@ router.post('/admin/resolve-report',
     try {
       const { reportId, resolution, notes, suspendContent } = req.body;
       const adminId = req.userId;
-      const supabase = getSupabase();
+      const db = getDb();
       
       // Update the report
-      const { data: report, error: updateError } = await supabase
+      const { data: report, error: updateError } = await db
         .from('content_reports')
         .update({
           status: resolution,
@@ -2135,7 +2068,7 @@ router.post('/admin/resolve-report',
       
       // If requested, suspend the content
       if (suspendContent && report) {
-        await supabase
+        await db
           .from('shareable_links')
           .update({
             is_active: false,

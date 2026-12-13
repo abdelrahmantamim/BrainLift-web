@@ -1,72 +1,141 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import ReactDOM from 'react-dom';
 import {
-  MoreVertical,
-  Play,
-  Trash2,
+  AlertCircle,
+  Clock,
+  CloudOff,
   Edit3,
+  FileDown,
+  Hash,
+  Loader2,
+  MoreVertical,
+  Pencil,
+  Play,
   Share2,
   Tag,
+  Trash2,
   Trophy,
-  Clock,
-  Hash,
-  FileDown,
-  Loader2,
 } from 'lucide-react';
 import type { Quiz } from '@/types/quiz.types';
-import { QUIZ_CATEGORIES, DIFFICULTY_CONFIG } from '@/types/quiz.types';
+import { DIFFICULTY_CONFIG, formatBestScore, getCategoryInfo } from '@/types/quiz.types';
 import { cn } from '@/lib/utils';
 import { safeFormatDistanceToNow } from '@/utils/dateUtils';
-import { quizService } from '@/services/quiz.service';
 import { pdfService } from '@/services/pdf.service';
 import toast from 'react-hot-toast';
 import { ShareModal } from '@/components/common/ShareModal';
 
 interface QuizCardProps {
   quiz: Quiz;
-  onPlay: (quiz: Quiz) => void;
+  onStart: (quiz: Quiz) => void;
+  onEdit: (quiz: Quiz) => void;
   onDelete: (quiz: Quiz) => void;
   onRename: (quiz: Quiz) => void;
   onUpdateTags: (quiz: Quiz) => void;
-  onClick?: (quiz: Quiz) => void;
   viewMode?: 'grid' | 'list';
+  /** Sharing and PDF export need a connection. */
+  online?: boolean;
+  /** Position in the list; only picks the accent colour. */
+  index?: number;
 }
 
-// Rotating shadow colors based on index
-const getShadowClass = (index: number) => {
-  const shadows = ['shadow-clay-coral', 'shadow-clay-teal', 'shadow-clay-yellow', 'shadow-clay-lilac'];
-  return shadows[index % 4];
+const SHADOWS = ['shadow-clay-coral', 'shadow-clay-teal', 'shadow-clay-yellow', 'shadow-clay-lilac'];
+const MENU_WIDTH = 200;
+const VISIBLE_TAGS = 3;
+
+const DIFFICULTY_BADGE: Record<NonNullable<Quiz['difficulty']>, string> = {
+  easy: 'bg-pg-teal/20 border-pg-teal',
+  medium: 'bg-pg-yellow/20 border-pg-yellow',
+  hard: 'bg-pg-coral/20 border-pg-coral',
 };
 
-let cardIndexCounter = 0;
+const chip = 'inline-flex max-w-full min-w-0 items-center gap-1 rounded-full border-2 px-2.5 py-0.5 text-xs font-body font-semibold text-pg-text';
+const menuItem =
+  'flex w-full items-center gap-2 px-4 py-2.5 text-left text-sm font-body text-pg-navy transition-colors hover:bg-pg-cream disabled:cursor-not-allowed disabled:opacity-50';
 
 export const QuizCard: React.FC<QuizCardProps> = ({
   quiz,
-  onPlay,
+  onStart,
+  onEdit,
   onDelete,
   onRename,
   onUpdateTags,
-  onClick,
   viewMode = 'grid',
+  online = true,
+  index = 0,
 }) => {
   const [showMenu, setShowMenu] = useState(false);
   const [showShareModal, setShowShareModal] = useState(false);
   const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(null);
   const [isExportingPDF, setIsExportingPDF] = useState(false);
-  const [cardIndex] = useState(() => cardIndexCounter++);
   const menuBtnRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
 
-  const handleExportPDF = async (e: React.MouseEvent) => {
-    e.stopPropagation();
+  const category = getCategoryInfo(quiz.category);
+  const difficulty = quiz.difficulty ? DIFFICULTY_CONFIG[quiz.difficulty] : null;
+  const bestScore = formatBestScore(quiz);
+  const questionCount = quiz.questions.length;
+  const tags = quiz.tags ?? [];
+  const shownTags = tags.slice(0, VISIBLE_TAGS);
+  const hiddenTags = tags.slice(VISIBLE_TAGS);
+  const isList = viewMode === 'list';
+
+  /** Puts the menu next to its button, wherever the button is on screen right now. */
+  const placeMenu = useCallback(() => {
+    const button = menuBtnRef.current;
+    if (!button) return;
+    const rect = button.getBoundingClientRect();
+    // The button has been scrolled off the screen: nothing left to hang the menu on.
+    if (rect.bottom < 0 || rect.top > window.innerHeight) {
+      setShowMenu(false);
+      return;
+    }
+    const height = menuRef.current?.offsetHeight ?? 0;
+    // Right-aligned under the button, but never off either edge of a narrow screen.
+    const maxLeft = Math.max(8, window.innerWidth - MENU_WIDTH - 8);
+    // Below the button when there is room, otherwise above it.
+    const below = rect.bottom + 4;
+    const top = below + height <= window.innerHeight - 8 ? below : Math.max(8, rect.top - 4 - height);
+    const left = Math.min(Math.max(8, rect.right - MENU_WIDTH), maxLeft);
+    setMenuPos((current) => (current && current.top === top && current.left === left ? current : { top, left }));
+  }, []);
+
+  // The menu is rendered invisibly first, measured here, then placed.
+  useLayoutEffect(() => {
+    if (!showMenu) {
+      setMenuPos(null);
+      return;
+    }
+    placeMenu();
+  }, [showMenu, placeMenu]);
+
+  useEffect(() => {
+    if (!showMenu) return;
+    const close = () => setShowMenu(false);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') close();
+    };
+    // A fixed-position menu would drift away from its button on scroll or
+    // resize: it follows the button instead. (Closing here would also close a
+    // menu opened while the page is still gliding to a stop.)
+    window.addEventListener('resize', placeMenu);
+    window.addEventListener('scroll', placeMenu, true);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('resize', placeMenu);
+      window.removeEventListener('scroll', placeMenu, true);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [showMenu, placeMenu]);
+
+  const handleExportPDF = async () => {
     setShowMenu(false);
     setIsExportingPDF(true);
     try {
-      const fullQuiz = await quizService.getQuiz(quiz.id);
       const blob = await pdfService.generatePDF({
         content: JSON.stringify({
-          title: fullQuiz.title,
-          description: fullQuiz.description,
-          questions: fullQuiz.questions.map((q: { question: string; options: string[]; correctAnswer: number; explanation?: string }) => ({
+          title: quiz.title,
+          description: quiz.description,
+          questions: quiz.questions.map((q) => ({
             question: q.question,
             options: q.options,
             correctAnswer: q.options[q.correctAnswer],
@@ -74,7 +143,7 @@ export const QuizCard: React.FC<QuizCardProps> = ({
           })),
         }),
         type: 'quiz',
-        title: fullQuiz.title,
+        title: quiz.title,
       });
       pdfService.downloadPDF(blob, `quiz-${quiz.title.toLowerCase().replace(/\s+/g, '-')}.pdf`);
       toast.success('PDF downloaded');
@@ -85,300 +154,218 @@ export const QuizCard: React.FC<QuizCardProps> = ({
     }
   };
 
-  const category = QUIZ_CATEGORIES.find(c => c.id === quiz.category) || QUIZ_CATEGORIES[4];
-  const difficulty = quiz.difficulty ? DIFFICULTY_CONFIG[quiz.difficulty] : null;
+  const needsConnection = !online ? 'Needs a connection' : undefined;
+  // The server has to know the quiz before it can make a share link for it.
+  const shareBlocked = !online || quiz.pending;
+  const shareHint = !online ? 'Needs a connection' : quiz.pending ? 'Available once this quiz has been saved to your account' : undefined;
 
-  // Get difficulty color based on level
-  const getDifficultyBadgeClass = (level: string) => {
-    switch (level) {
-      case 'easy':
-        return 'bg-pg-teal/20 border-pg-teal text-pg-teal';
-      case 'medium':
-        return 'bg-pg-yellow/20 border-pg-yellow text-pg-yellow';
-      case 'hard':
-        return 'bg-pg-coral/20 border-pg-coral text-pg-coral';
-      default:
-        return 'bg-pg-indigo/20 border-pg-indigo text-pg-indigo';
-    }
-  };
-
-  useEffect(() => {
-    if (showMenu && menuBtnRef.current) {
-      const rect = menuBtnRef.current.getBoundingClientRect();
-      setMenuPos({ top: rect.bottom + 4, left: rect.right });
-    }
-  }, [showMenu]);
-
-  const dropdownMenu = showMenu && menuPos ? ReactDOM.createPortal(
-    <>
-      <div
-        className="fixed inset-0 z-[9998]"
-        onClick={(e) => {
-          e.stopPropagation();
-          setShowMenu(false);
-        }}
-      />
-      <div
-        className="fixed z-[9999] bg-pg-surface border-2 border-pg-navy rounded-xl shadow-clay-navy overflow-hidden min-w-[160px]"
-        style={{ top: menuPos.top, left: menuPos.left - 160 }}
-      >
-        <button
-          onClick={(e) => {
-            e.stopPropagation();
-            onRename(quiz);
-            setShowMenu(false);
-          }}
-          className="flex items-center gap-2 w-full px-4 py-2 hover:bg-pg-cream transition-colors text-left font-body text-pg-navy"
-        >
-          <Edit3 className="w-4 h-4" />
-          Rename
-        </button>
-        <button
-          onClick={(e) => {
-            e.stopPropagation();
-            onUpdateTags(quiz);
-            setShowMenu(false);
-          }}
-          className="flex items-center gap-2 w-full px-4 py-2 hover:bg-pg-cream transition-colors text-left font-body text-pg-navy"
-        >
-          <Tag className="w-4 h-4" />
-          Edit Tags
-        </button>
-        <button
-          onClick={(e) => {
-            e.stopPropagation();
-            setShowShareModal(true);
-            setShowMenu(false);
-          }}
-          className="flex items-center gap-2 w-full px-4 py-2 hover:bg-pg-cream transition-colors text-left font-body text-pg-navy"
-        >
-          <Share2 className="w-4 h-4" />
-          Share
-        </button>
-        <button
-          onClick={handleExportPDF}
-          disabled={isExportingPDF}
-          className="flex items-center gap-2 w-full px-4 py-2 hover:bg-pg-cream transition-colors text-left font-body text-pg-navy disabled:opacity-50"
-        >
-          {isExportingPDF ? <Loader2 className="w-4 h-4 animate-spin" /> : <FileDown className="w-4 h-4" />}
-          {isExportingPDF ? 'Exporting...' : 'Export PDF'}
-        </button>
-        <button
-          onClick={(e) => {
-            e.stopPropagation();
-            onDelete(quiz);
-            setShowMenu(false);
-          }}
-          className="flex items-center gap-2 w-full px-4 py-2 hover:bg-pg-cream transition-colors text-left font-body text-pg-coral"
-        >
-          <Trash2 className="w-4 h-4" />
-          Delete
-        </button>
-      </div>
-    </>,
-    document.getElementById('modal-root') as HTMLElement
-  ) : null;
-
-  if (viewMode === 'list') {
-    return (
-      <div
-        className={cn(
-          "border-3 border-pg-navy rounded-2xl bg-pg-surface cursor-pointer hover:translate-y-[-2px] transition-all duration-200",
-          getShadowClass(cardIndex)
-        )}
-        onClick={() => onClick?.(quiz)}
-      >
-        <div className="p-4 flex items-center gap-4">
-          {/* Icon */}
-          <div className={cn(
-            "w-10 h-10 min-w-[2.5rem] min-h-[2.5rem] rounded-xl flex items-center justify-center text-lg flex-shrink-0 border-2 border-pg-navy overflow-hidden",
-            category.gradient
-          )}>
-            <span className="leading-none">{category.icon}</span>
-          </div>
-
-          {/* Content */}
-          <div className="flex-1 min-w-0">
-            <div className="flex items-center gap-2 mb-1">
-              <h3 className="font-heading text-lg truncate text-pg-navy">{quiz.title}</h3>
-              {difficulty && (
-                <span className={cn(
-                  "inline-flex px-3 py-1 rounded-full text-xs font-heading border-2",
-                  getDifficultyBadgeClass(quiz.difficulty!)
-                )}>
-                  {difficulty.label}
-                </span>
-              )}
-            </div>
-            <div className="flex items-center gap-4 text-sm font-body text-pg-text-secondary">
-              <span className="inline-flex items-center gap-1 bg-pg-yellow/20 border-2 border-pg-navy rounded-full px-3 py-1 font-heading text-sm">
-                <Hash className="w-3.5 h-3.5" />
-                {quiz.questionCount}
-              </span>
-              {quiz.attempts > 0 && quiz.bestScore !== undefined && (
-                <span className="flex items-center gap-1">
-                  <Trophy className="w-3.5 h-3.5 text-pg-yellow" />
-                  {quiz.bestScore}%
-                </span>
-              )}
-              {quiz.tags && quiz.tags.length > 0 && (
-                <div className="flex gap-1">
-                  {quiz.tags.slice(0, 2).map((tag, i) => (
-                    <span key={i} className="px-2 py-0.5 text-xs rounded-full border border-pg-navy bg-pg-cream font-body">
-                      {tag}
-                    </span>
-                  ))}
-                  {quiz.tags.length > 2 && (
-                    <span className="text-xs font-body">+{quiz.tags.length - 2}</span>
-                  )}
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Actions */}
-          <div className="flex items-center gap-2">
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                onPlay(quiz);
-              }}
-              className="btn-gradient px-4 py-2 font-heading rounded-xl text-white"
+  const dropdownMenu =
+    showMenu
+      ? ReactDOM.createPortal(
+          <>
+            <div className="fixed inset-0 z-[9998]" data-testid="card-menu-backdrop" onClick={() => setShowMenu(false)} />
+            <div
+              ref={menuRef}
+              role="menu"
+              data-testid="card-menu-list"
+              className="fixed z-[9999] overflow-hidden rounded-xl border-2 border-pg-navy bg-pg-surface shadow-clay-navy"
+              style={menuPos ? { top: menuPos.top, left: menuPos.left, width: MENU_WIDTH } : { top: 0, left: 0, width: MENU_WIDTH, visibility: 'hidden' }}
             >
-              Play
-            </button>
-
-            <button
-              ref={menuBtnRef}
-              onClick={(e) => {
-                e.stopPropagation();
-                setShowMenu(!showMenu);
-              }}
-              className="p-2 rounded-lg hover:bg-pg-cream transition-colors text-pg-navy"
-            >
-              <MoreVertical className="w-4 h-4" />
-            </button>
-            {dropdownMenu}
-          </div>
-        </div>
-
-        {/* Share Modal */}
-        <ShareModal
-          isOpen={showShareModal}
-          onClose={() => setShowShareModal(false)}
-          contentType="quiz"
-          contentId={quiz.id}
-          title={quiz.title}
-        />
-      </div>
-    );
-  }
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setShowMenu(false);
+                  onRename(quiz);
+                }}
+                className={menuItem}
+              >
+                <Edit3 aria-hidden="true" className="h-4 w-4 shrink-0" />
+                Rename
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setShowMenu(false);
+                  onUpdateTags(quiz);
+                }}
+                className={menuItem}
+              >
+                <Tag aria-hidden="true" className="h-4 w-4 shrink-0" />
+                Edit Tags
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={shareBlocked}
+                title={shareHint}
+                onClick={() => {
+                  setShowMenu(false);
+                  setShowShareModal(true);
+                }}
+                className={menuItem}
+              >
+                <Share2 aria-hidden="true" className="h-4 w-4 shrink-0" />
+                Share
+              </button>
+              <button type="button" role="menuitem" onClick={handleExportPDF} disabled={isExportingPDF || !online} title={needsConnection} className={menuItem}>
+                {isExportingPDF ? <Loader2 aria-hidden="true" className="h-4 w-4 shrink-0 animate-spin" /> : <FileDown aria-hidden="true" className="h-4 w-4 shrink-0" />}
+                {isExportingPDF ? 'Exporting...' : 'Export PDF'}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setShowMenu(false);
+                  onDelete(quiz);
+                }}
+                className={cn(menuItem, 'text-pg-coral')}
+              >
+                <Trash2 aria-hidden="true" className="h-4 w-4 shrink-0" />
+                Delete
+              </button>
+            </div>
+          </>,
+          document.getElementById('modal-root') ?? document.body,
+        )
+      : null;
 
   return (
-    <div
+    <article
+      data-testid="quiz-card"
+      data-quiz-id={quiz.id}
+      data-view={viewMode}
       className={cn(
-        "border-3 border-pg-navy rounded-2xl bg-pg-surface cursor-pointer hover:translate-y-[-2px] transition-all duration-200 group",
-        getShadowClass(cardIndex)
+        'flex min-w-0 flex-col gap-3 rounded-2xl border-3 border-pg-navy bg-pg-surface',
+        isList ? 'p-4' : 'h-full p-4 sm:p-5',
+        SHADOWS[index % SHADOWS.length],
       )}
-      onClick={() => onClick?.(quiz)}
     >
-      <div className="p-6">
-        {/* Header */}
-        <div className="flex items-start justify-between mb-4">
-          <div className="flex items-center gap-3">
-            <div className={cn(
-              "w-10 h-10 min-w-[2.5rem] min-h-[2.5rem] rounded-xl flex items-center justify-center text-lg border-2 border-pg-navy overflow-hidden flex-shrink-0",
-              category.gradient
-            )}>
-              <span className="leading-none">{category.icon}</span>
-            </div>
-            <div>
-              <h3 className="font-heading text-lg line-clamp-1 text-pg-navy">{quiz.title}</h3>
-              {quiz.description && (
-                <p className="text-sm font-body text-pg-text-secondary line-clamp-1">{quiz.description}</p>
-              )}
-            </div>
-          </div>
-
-          {/* Actions Menu */}
-          <button
-            ref={menuBtnRef}
-            onClick={(e) => {
-              e.stopPropagation();
-              setShowMenu(!showMenu);
-            }}
-            className="p-2 rounded-lg hover:bg-pg-cream transition-colors opacity-0 group-hover:opacity-100 text-pg-navy"
-          >
-            <MoreVertical className="w-4 h-4" />
-          </button>
-          {dropdownMenu}
-        </div>
-
-        {/* Stats */}
-        <div className="flex items-center gap-3 mb-4 text-sm flex-wrap">
-          <span className="inline-flex items-center gap-1 bg-pg-yellow/20 border-2 border-pg-navy rounded-full px-3 py-1 font-heading text-sm">
-            <Hash className="w-4 h-4" />
-            {quiz.questionCount}
-          </span>
-
-          {quiz.bestScore !== undefined && (
-            <span className="inline-flex items-center gap-1 bg-pg-yellow/20 border-2 border-pg-navy rounded-full px-3 py-1 font-heading text-sm">
-              <Trophy className="w-4 h-4 text-pg-yellow" />
-              {quiz.bestScore}/{quiz.questionCount}
-            </span>
+      {/* Title row. The menu button is always there: touch screens have no hover. */}
+      <div className="flex min-w-0 items-start gap-3">
+        <div
+          aria-hidden="true"
+          className={cn(
+            'flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-xl border-2 border-pg-navy text-lg leading-none',
+            category?.gradient ?? 'bg-pg-indigo/20',
           )}
-
-          {quiz.lastAttempt && (
-            <span className="flex items-center gap-1 font-body text-pg-text-secondary">
-              <Clock className="w-4 h-4" />
-              {safeFormatDistanceToNow(quiz.lastAttempt, { addSuffix: true })}
-            </span>
-          )}
-        </div>
-
-        {/* Tags */}
-        {(difficulty || (quiz.tags && quiz.tags.length > 0)) && (
-          <div className="flex items-center gap-2 flex-wrap mb-4">
-            {difficulty && (
-              <span className={cn(
-                "inline-flex px-3 py-1 rounded-full text-xs font-heading border-2",
-                getDifficultyBadgeClass(quiz.difficulty!)
-              )}>
-                {difficulty.label}
-              </span>
-            )}
-            {quiz.tags?.map((tag) => (
-              <span
-                key={tag}
-                className="px-3 py-1 rounded-full text-xs border border-pg-navy bg-pg-cream font-body text-pg-navy"
-              >
-                {tag}
-              </span>
-            ))}
-          </div>
-        )}
-
-        {/* Play Button */}
-        <button
-          onClick={(e) => {
-            e.stopPropagation();
-            onPlay(quiz);
-          }}
-          className="w-full py-3 btn-gradient font-heading rounded-xl text-white flex items-center justify-center gap-2 hover:translate-y-[-2px] transition-transform"
         >
-          <Play className="w-5 h-5" />
-          Start Quiz
+          {category?.icon ?? '🎯'}
+        </div>
+        <div className="min-w-0 flex-1">
+          <h3
+            data-testid="card-title"
+            title={quiz.title}
+            className={cn('font-heading text-lg leading-snug text-pg-navy [overflow-wrap:anywhere]', isList ? 'line-clamp-1' : 'line-clamp-2')}
+          >
+            {quiz.title || 'Untitled quiz'}
+          </h3>
+          {quiz.description && (
+            <p title={quiz.description} className="line-clamp-1 text-sm font-body text-pg-text-secondary [overflow-wrap:anywhere]">
+              {quiz.description}
+            </p>
+          )}
+        </div>
+        <button
+          ref={menuBtnRef}
+          type="button"
+          data-testid="card-menu"
+          aria-label={`More actions for ${quiz.title || 'this quiz'}`}
+          aria-haspopup="menu"
+          aria-expanded={showMenu}
+          onClick={() => setShowMenu((open) => !open)}
+          className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border-2 border-[color:var(--pg-border)] text-pg-navy transition-colors hover:bg-pg-cream"
+        >
+          <MoreVertical aria-hidden="true" className="h-4 w-4" />
+        </button>
+        {dropdownMenu}
+      </div>
+
+      {/* Facts */}
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <span className={cn(chip, 'border-pg-navy bg-pg-yellow/20')} title={`${questionCount} question${questionCount === 1 ? '' : 's'}`}>
+          <Hash aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+          <span data-testid="card-question-count">{questionCount}</span>
+          <span className="sr-only">question{questionCount === 1 ? '' : 's'}</span>
+        </span>
+        {bestScore && (
+          <span data-testid="card-best-score" className={cn(chip, 'border-pg-navy bg-pg-yellow/20')} title={`Best score ${bestScore}`}>
+            <Trophy aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+            <span className="sr-only">Best score </span>
+            {bestScore}
+          </span>
+        )}
+        {difficulty && quiz.difficulty && (
+          <span data-testid="card-difficulty" className={cn(chip, DIFFICULTY_BADGE[quiz.difficulty])}>
+            {difficulty.label}
+          </span>
+        )}
+        {category && (
+          <span data-testid="card-category" className={cn(chip, 'border-[color:var(--pg-border)]')} title={category.name}>
+            <span className="min-w-0 truncate">{category.name}</span>
+          </span>
+        )}
+        {quiz.stats?.lastAttempt && (
+          <span className="inline-flex min-w-0 items-center gap-1 text-xs font-body text-pg-text-secondary">
+            <Clock aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+            <span className="min-w-0 truncate">{safeFormatDistanceToNow(quiz.stats.lastAttempt, { addSuffix: true })}</span>
+          </span>
+        )}
+        {quiz.conflictId && (
+          <span data-testid="card-conflict" className={cn(chip, 'border-pg-coral bg-pg-coral/10')} title="Edited differently on another device. Review it from the banner at the top.">
+            <AlertCircle aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+            To review
+          </span>
+        )}
+        {quiz.pending && (
+          <span data-testid="card-pending" className="inline-flex min-w-0 items-center gap-1 text-xs font-body text-pg-text-secondary" title="This quiz has changes that have not reached your account yet. They will be sent automatically.">
+            <CloudOff aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+            Saved on this device
+          </span>
+        )}
+      </div>
+
+      {/* Tags: a few, then "+N" */}
+      {tags.length > 0 && (
+        <div data-testid="card-tags" className="flex min-w-0 flex-wrap items-center gap-1.5">
+          {shownTags.map((tag) => (
+            <span key={tag} title={tag} className="min-w-0 max-w-full truncate rounded-full border border-pg-navy bg-pg-cream px-2.5 py-0.5 text-xs font-body text-pg-navy">
+              {tag}
+            </span>
+          ))}
+          {hiddenTags.length > 0 && (
+            <span data-testid="card-tags-more" title={hiddenTags.join(', ')} className="shrink-0 rounded-full border border-[color:var(--pg-border)] px-2 py-0.5 text-xs font-body font-semibold text-pg-text-secondary">
+              +{hiddenTags.length}
+              <span className="sr-only"> more tags: {hiddenTags.join(', ')}</span>
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Actions: two stacked full-width rows in every view and at every width. */}
+      <div className="mt-auto flex min-w-0 flex-col gap-2">
+        <button
+          type="button"
+          data-testid="card-start"
+          onClick={() => onStart(quiz)}
+          className="btn-gradient flex w-full min-w-0 items-center justify-center gap-2 rounded-xl px-4 py-2.5 font-heading text-white"
+        >
+          <Play aria-hidden="true" className="h-4 w-4 shrink-0" />
+          Start
+        </button>
+        <button
+          type="button"
+          data-testid="card-edit"
+          onClick={() => onEdit(quiz)}
+          className="flex w-full min-w-0 items-center justify-center gap-2 rounded-xl border-2 border-pg-navy bg-pg-surface px-4 py-2.5 font-heading text-pg-navy transition-colors hover:bg-pg-cream"
+        >
+          <Pencil aria-hidden="true" className="h-4 w-4 shrink-0" />
+          Edit
         </button>
       </div>
 
-      {/* Share Modal */}
-      <ShareModal
-        isOpen={showShareModal}
-        onClose={() => setShowShareModal(false)}
-        contentType="quiz"
-        contentId={quiz.id}
-        title={quiz.title}
-      />
-    </div>
+      <ShareModal isOpen={showShareModal} onClose={() => setShowShareModal(false)} contentType="quiz" contentId={quiz.id} title={quiz.title} />
+    </article>
   );
 };

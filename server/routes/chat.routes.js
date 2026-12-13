@@ -2,7 +2,10 @@ import { validate } from '../middleware/validate.js';
 import express from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { authMiddleware } from '../middleware/auth.middleware.js';
-import { getOpenAI, getSupabase, getGenAI } from '../config/services.config.js';
+import { getOpenAI, getDb, getGenAI } from '../config/services.config.js';
+import { requireAiConfigured } from '../config/aiAvailability.js';
+import { ownFileContext, FILE_CONTEXT_DENIED } from '../utils/fileContextAccess.js';
+import { isDbUnavailable } from '../db/http.js';
 import { getModelConfig } from '../utils/modelConfig.js';
 import { generateAIResponse, generateOpenAIStreamingResponse } from '../services/ai/unifiedAIService.js';
 import { checkSubscriptionLimit } from '../middleware/subscriptionLimits.middleware.js';
@@ -37,15 +40,21 @@ const userConversations = {};
 // router.use(authMiddleware); // Removed to prevent overriding req.userId
 
 // Chat endpoint with user-specific rate limiting
-router.post('/message', userChatLimiter, validate(sendMessageSchema), checkSubscriptionLimit('chat'), async (req, res) => {
+router.post('/message', requireAiConfigured, userChatLimiter, validate(sendMessageSchema), checkSubscriptionLimit('chat'), async (req, res) => {
   const startTime = Date.now();
   const timings = {};
   
   let isNewSession = false; // Declare here so it's accessible throughout the handler
   
   try {
-    const { message, fileContext, conversationId, aiResponseStyle } = req.body;
+    const { message, fileContext: requestedFileContext, conversationId, aiResponseStyle } = req.body;
     isNewSession = !conversationId; // Set the value here
+
+    // Only the signed-in student's own files are ever read, whatever ids the request names.
+    if (!req.userId) return res.status(401).json({ error: { message: 'Unauthorized' } });
+    const fileAccess = await ownFileContext(getDb(), requestedFileContext, req.userId);
+    if (fileAccess.denied) return res.status(404).json(FILE_CONTEXT_DENIED);
+    const fileContext = fileAccess.context;
     
     console.log('[Chat] Received message request:', { 
       hasMessage: !!message, 
@@ -59,7 +68,7 @@ router.post('/message', userChatLimiter, validate(sendMessageSchema), checkSubsc
       return res.status(400).json({ error: { message: 'Message is required' } });
     }
     
-    const supabase = getSupabase();
+    const db = getDb();
     const openai = getOpenAI();
     const genAI = getGenAI();
     const modelConfig = getModelConfig();
@@ -85,7 +94,7 @@ router.post('/message', userChatLimiter, validate(sendMessageSchema), checkSubsc
         timings.historySkipped = true;
       } else {
         // Try to use optimized function first
-        const { data: previousMessages, error: historyError } = await supabase
+        const { data: previousMessages, error: historyError } = await db
           .rpc('get_conversation_messages', {
             p_conversation_id: conversationId,
             p_user_id: userId,
@@ -99,10 +108,11 @@ router.post('/message', userChatLimiter, validate(sendMessageSchema), checkSubsc
       } else {
         // Fallback to original query if function doesn't exist
         console.log('Using fallback conversation history query');
-        const { data: fallbackMessages, error: fallbackError } = await supabase
+        const { data: fallbackMessages, error: fallbackError } = await db
           .from('chat_conversations')
           .select('id, session_id, role, content, created_at')
           .eq('session_id', conversationId)
+          .eq('user_id', userId) // the conversation id comes from the request
           .order('created_at', { ascending: false })
           .limit(20);
 
@@ -131,10 +141,11 @@ router.post('/message', userChatLimiter, validate(sendMessageSchema), checkSubsc
           const fileIds = fileContext.files.map(f => f.id);
           
           // Try to use optimized batch query
-          const { data: fileChunksData, error: batchError } = await supabase
+          const { data: fileChunksData, error: batchError } = await db
             .rpc('get_chat_file_chunks', {
               p_file_ids: fileIds,
-              p_chunk_limit: 10
+              p_chunk_limit: 10,
+              p_user_id: userId
             });
           
           if (!batchError && fileChunksData) {
@@ -154,7 +165,7 @@ router.post('/message', userChatLimiter, validate(sendMessageSchema), checkSubsc
             // Fallback to individual queries
             console.log('Using fallback file chunk queries');
             for (const file of fileContext.files) {
-              const { data: chunks, error: chunksError } = await supabase
+              const { data: chunks, error: chunksError } = await db
                 .from('file_chunks')
                 .select('id, content, chunk_index, metadata')
                 .eq('file_id', file.id)
@@ -200,10 +211,11 @@ router.post('/message', userChatLimiter, validate(sendMessageSchema), checkSubsc
           
           if (processedFileIds.length > 0) {
             // Try to use optimized batch query
-            const { data: fileChunksData, error: batchError } = await supabase
+            const { data: fileChunksData, error: batchError } = await db
               .rpc('get_chat_file_chunks', {
                 p_file_ids: processedFileIds,
-                p_chunk_limit: 10
+                p_chunk_limit: 10,
+                p_user_id: userId
               });
             
             if (!batchError && fileChunksData) {
@@ -224,7 +236,7 @@ router.post('/message', userChatLimiter, validate(sendMessageSchema), checkSubsc
               console.log('Using fallback folder chunk queries');
               for (const file of fileContext.processedFiles) {
                 if (file.status === 'processed' || file.status === 'already_processed') {
-                  const { data: chunks, error: chunksError } = await supabase
+                  const { data: chunks, error: chunksError } = await db
                     .from('file_chunks')
                     .select('id, content, chunk_index, metadata')
                     .eq('file_id', file.id)
@@ -268,7 +280,7 @@ router.post('/message', userChatLimiter, validate(sendMessageSchema), checkSubsc
           let actualFileId = fileContext.id;
           
           // First try with the provided file ID
-          const result = await supabase
+          const result = await db
             .from('file_chunks')
             .select('id, content, chunk_index, metadata')
             .eq('file_id', fileContext.id)
@@ -281,7 +293,7 @@ router.post('/message', userChatLimiter, validate(sendMessageSchema), checkSubsc
           if (chunks.length === 0) {
             console.log(`No chunks found for file ${fileContext.id}, looking for alternative files`);
             
-            const { data: alternativeFiles } = await supabase
+            const { data: alternativeFiles } = await db
               .from('files')
               .select('id')
               .eq('user_id', userId)
@@ -290,7 +302,7 @@ router.post('/message', userChatLimiter, validate(sendMessageSchema), checkSubsc
             
             if (alternativeFiles && alternativeFiles.length > 0) {
               for (const altFile of alternativeFiles) {
-                const { data: altChunks } = await supabase
+                const { data: altChunks } = await db
                   .from('file_chunks')
                   .select('id, content, chunk_index, metadata')
                   .eq('file_id', altFile.id)
@@ -346,7 +358,7 @@ router.post('/message', userChatLimiter, validate(sendMessageSchema), checkSubsc
           } else {
             console.log(`No chunks found for file ${fileContext.id}`);
             // Let's also check if there's any file with this ID
-            const { data: fileCheck, error: fileCheckError } = await supabase
+            const { data: fileCheck, error: fileCheckError } = await db
               .from('files')
               .select('id, name, uploaded_at')
               .eq('id', fileContext.id)
@@ -363,7 +375,7 @@ router.post('/message', userChatLimiter, validate(sendMessageSchema), checkSubsc
                 .replace(/[%_\\]/g, '\\$&') // Escape SQL wildcards
                 .replace(/'/g, "''"); // Escape single quotes
               
-              const { data: similarFiles } = await supabase
+              const { data: similarFiles } = await db
                 .from('files')
                 .select('id, name, user_id, uploaded_at')
                 .eq('user_id', userId)
@@ -375,7 +387,7 @@ router.post('/message', userChatLimiter, validate(sendMessageSchema), checkSubsc
             } else {
               console.log(`File exists in DB:`, fileCheck);
               // Check chunk count
-              const { count } = await supabase
+              const { count } = await db
                 .from('file_chunks')
                 .select('*', { count: 'exact', head: true })
                 .eq('file_id', fileContext.id);
@@ -384,7 +396,7 @@ router.post('/message', userChatLimiter, validate(sendMessageSchema), checkSubsc
               // If no chunks, let's check for files with same name that might have chunks
               if (count === 0) {
                 const decodedName = decodeURIComponent(fileContext.name);
-                const { data: filesWithSameName } = await supabase
+                const { data: filesWithSameName } = await db
                   .from('files')
                   .select('id, name, uploaded_at')
                   .eq('user_id', userId)
@@ -396,7 +408,7 @@ router.post('/message', userChatLimiter, validate(sendMessageSchema), checkSubsc
                 // Check which files have chunks
                 if (filesWithSameName && filesWithSameName.length > 0) {
                   for (const file of filesWithSameName) {
-                    const { count: fileChunkCount } = await supabase
+                    const { count: fileChunkCount } = await db
                       .from('file_chunks')
                       .select('*', { count: 'exact', head: true })
                       .eq('file_id', file.id);
@@ -571,7 +583,7 @@ router.post('/message', userChatLimiter, validate(sendMessageSchema), checkSubsc
       if (req.userId && !skipPreferenceFetch) {
         try {
           timings.prefFetchStart = Date.now() - startTime;
-          const { data: profileData } = await supabase
+          const { data: profileData } = await db
             .from('profiles')
             .select('preferences')
             .eq('id', req.userId)
@@ -753,7 +765,9 @@ router.post('/message', userChatLimiter, validate(sendMessageSchema), checkSubsc
           timings.openAIStart = Date.now() - startTime;
           
           // Check semantic cache first for non-image queries
-          if (!hasImageContent && !fileChunks.length) {
+          // Only for a bare question: an answer built from file text depends on
+          // which files were attached, which the cache key does not know.
+          if (!hasImageContent && !fileChunks.length && contextualMessage === message) {
             const cachedResponse = semanticCache.get(message, activeModel.model_name, userId, userLanguage, finalAiResponseStyle);
             if (cachedResponse) {
               response = cachedResponse;
@@ -791,7 +805,7 @@ router.post('/message', userChatLimiter, validate(sendMessageSchema), checkSubsc
             response = aiResponse.content;
             
             // Cache the response for future use
-            if (!hasImageContent && !fileChunks.length && response) {
+            if (!hasImageContent && !fileChunks.length && contextualMessage === message && response) {
               semanticCache.set(message, activeModel.model_name, userId, response, userLanguage, finalAiResponseStyle);
             }
           }
@@ -861,7 +875,7 @@ router.post('/message', userChatLimiter, validate(sendMessageSchema), checkSubsc
       
       if (convId) {
         // Try to find existing session
-        const { data: existingSession, error: sessionError } = await supabase
+        const { data: existingSession, error: sessionError } = await db
           .from('study_sessions')
           .select('id')
           .eq('id', convId)
@@ -874,7 +888,7 @@ router.post('/message', userChatLimiter, validate(sendMessageSchema), checkSubsc
       if (!session) {
         // Create new study session
         console.log('[Chat] Creating new study session');
-        const { data: newSession, error: createError } = await supabase
+        const { data: newSession, error: createError } = await db
           .from('study_sessions')
           .insert([{
             user_id: userIdForConversation,
@@ -961,7 +975,7 @@ router.post('/message', userChatLimiter, validate(sendMessageSchema), checkSubsc
       
       console.log('[Chat] Messages to insert:', JSON.stringify(messagesToInsert, null, 2));
       
-      const { error: msgError } = await supabase
+      const { error: msgError } = await db
         .from('chat_conversations')
         .insert(messagesToInsert);
       
@@ -1016,7 +1030,7 @@ router.post('/message', userChatLimiter, validate(sendMessageSchema), checkSubsc
             console.log('[Chat] Generated title:', generatedTitle);
             
             if (generatedTitle && convId) {
-              const { error: updateError } = await supabase
+              const { error: updateError } = await db
                 .from('study_sessions')
                 .update({ title: generatedTitle })
                 .eq('id', convId);
@@ -1107,7 +1121,7 @@ router.post('/message', userChatLimiter, validate(sendMessageSchema), checkSubsc
       const statsModule = await import('./stats.routes.js');
       
       // Get session title for better tracking
-      const { data: sessionInfo } = await supabase
+      const { data: sessionInfo } = await db
         .from('study_sessions')
         .select('title')
         .eq('id', convId)
@@ -1116,7 +1130,7 @@ router.post('/message', userChatLimiter, validate(sendMessageSchema), checkSubsc
       // Calculate approximate chat duration (rough estimate)
       const chatDuration = Math.max(1, Math.round(timings.totalTime / (1000 * 60))); // At least 1 minute
       
-      await statsModule.trackUserActivity(supabase, userIdForConversation, {
+      await statsModule.trackUserActivity(db, userIdForConversation, {
         sessionType: 'chat',
         contentId: convId,
         contentTitle: sessionInfo?.title || 'AI Chat Session',
@@ -1154,16 +1168,38 @@ router.post('/message', userChatLimiter, validate(sendMessageSchema), checkSubsc
 });
 
 // Streaming chat endpoint using Server-Sent Events
-router.post('/message/stream', userChatLimiter, validate(sendMessageSchema), checkSubscriptionLimit('chat'), async (req, res) => {
+router.post('/message/stream', requireAiConfigured, userChatLimiter, validate(sendMessageSchema), checkSubscriptionLimit('chat'), async (req, res) => {
   const startTime = Date.now();
   console.log('[Stream] Request received from user:', req.userId);
 
   try {
-    const { message, fileContext, conversationId, aiResponseStyle } = req.body;
+    const { message, fileContext: requestedFileContext, conversationId, aiResponseStyle } = req.body;
     console.log('[Stream] Message:', message?.substring(0, 50), 'sessionId:', conversationId);
 
     if (!message) {
       return res.status(400).json({ error: { message: 'Message is required' } });
+    }
+
+    // Only the signed-in student's own files are ever read, whatever ids the
+    // request names. Checked before the stream opens so a refusal is a normal response.
+    if (!req.userId) return res.status(401).json({ error: { message: 'Unauthorized' } });
+    const fileAccess = await ownFileContext(getDb(), requestedFileContext, req.userId);
+    if (fileAccess.denied) return res.status(404).json(FILE_CONTEXT_DENIED);
+    const fileContext = fileAccess.context;
+
+    // The conversation id comes from the request too. The exchange is saved to
+    // it only when it is the student's own conversation; otherwise a new one is
+    // started, as POST /message does.
+    let convId = conversationId;
+    if (convId) {
+      const { data: ownConversation, error: conversationError } = await getDb()
+        .from('study_sessions')
+        .select('id')
+        .eq('id', convId)
+        .eq('user_id', req.userId)
+        .single();
+      if (isDbUnavailable(conversationError)) throw conversationError;
+      if (!ownConversation) convId = null;
     }
 
     // Set up SSE headers with CORS support
@@ -1174,21 +1210,20 @@ router.post('/message/stream', userChatLimiter, validate(sendMessageSchema), che
     // CORS is handled by global middleware - do not override here
     res.flushHeaders();
 
-    const supabase = getSupabase();
+    const db = getDb();
     const openai = getOpenAI();
     const modelConfig = getModelConfig();
     const userId = req.userId;
     if (!userId) return res.status(401).json({ error: { message: 'Unauthorized' } });
 
-    let convId = conversationId;
-    let isNewSession = !conversationId;
+    let isNewSession = !convId;
 
     // Get conversation history if exists (last 10 messages for context)
     let conversationHistory = [];
-    if (conversationId && conversationId !== 'null' && conversationId !== 'undefined') {
-      const { data: previousMessages, error: historyError } = await supabase
+    if (convId) {
+      const { data: previousMessages, error: historyError } = await db
         .rpc('get_conversation_messages', {
-          p_conversation_id: conversationId,
+          p_conversation_id: convId,
           p_user_id: userId,
           p_limit: 10
         });
@@ -1213,7 +1248,7 @@ router.post('/message/stream', userChatLimiter, validate(sendMessageSchema), che
 
         let allChunks = [];
         for (const file of fileContext.files) {
-          const { data: fileChunks } = await supabase
+          const { data: fileChunks } = await db
             .from('file_chunks')
             .select('id, content, chunk_index, metadata')
             .eq('file_id', file.id)
@@ -1247,7 +1282,7 @@ router.post('/message/stream', userChatLimiter, validate(sendMessageSchema), che
         let allChunks = [];
         for (const file of fileContext.processedFiles) {
           if (file.status !== 'processed') continue;
-          const { data: fileChunks } = await supabase
+          const { data: fileChunks } = await db
             .from('file_chunks')
             .select('id, content, chunk_index, metadata')
             .eq('file_id', file.id)
@@ -1277,7 +1312,7 @@ router.post('/message/stream', userChatLimiter, validate(sendMessageSchema), che
       } else if (fileContext.id) {
         // Single file context
         console.log(`[Stream] Processing single file context: ${fileContext.id}`);
-        const { data: chunks } = await supabase
+        const { data: chunks } = await db
           .from('file_chunks')
           .select('id, content, chunk_index, metadata')
           .eq('file_id', fileContext.id)
@@ -1302,15 +1337,17 @@ router.post('/message/stream', userChatLimiter, validate(sendMessageSchema), che
         } else {
           console.log(`[Stream] No chunks found for file ${fileContext.id}, trying alternative files`);
           // Try to find another file with same name that has chunks
-          const { data: alternativeFiles } = await supabase
+          // Only among the student's own files: the name comes from the request.
+          const { data: alternativeFiles } = await db
             .from('files')
             .select('id')
+            .eq('user_id', userId)
             .eq('name', fileContext.name)
             .neq('id', fileContext.id);
 
           if (alternativeFiles && alternativeFiles.length > 0) {
             for (const altFile of alternativeFiles) {
-              const { data: altChunks } = await supabase
+              const { data: altChunks } = await db
                 .from('file_chunks')
                 .select('id, content, chunk_index, metadata')
                 .eq('file_id', altFile.id)
@@ -1357,7 +1394,7 @@ router.post('/message/stream', userChatLimiter, validate(sendMessageSchema), che
     // message itself is too short/ambiguous to identify a language).
     let preferredLanguage = 'English';
     try {
-      const { data: profileData } = await supabase
+      const { data: profileData } = await db
         .from('profiles')
         .select('preferences')
         .eq('id', userId)
@@ -1383,7 +1420,7 @@ router.post('/message/stream', userChatLimiter, validate(sendMessageSchema), che
 
     // Create or get session
     if (!convId) {
-      const { data: newSession, error: createError } = await supabase
+      const { data: newSession, error: createError } = await db
         .from('study_sessions')
         .insert([{
           user_id: userId,
@@ -1542,7 +1579,7 @@ router.post('/message/stream', userChatLimiter, validate(sendMessageSchema), che
       // only runs on a successful persist.
       setImmediate(async () => {
         try {
-          const ok = await saveChatMessagesWithRetry(supabase, messageRows, {
+          const ok = await saveChatMessagesWithRetry(db, messageRows, {
             convId, userId, contentLen: fullResponse.length,
           });
           if (ok) {
@@ -1572,7 +1609,7 @@ router.post('/message/stream', userChatLimiter, validate(sendMessageSchema), che
           try {
             console.log('[Stream] Starting title generation with model:', modelForTitle, 'for session:', sessionIdForTitle);
             const openaiClient = getOpenAI();
-            const supabaseClient = getSupabase();
+            const dbClient = getDb();
 
             // Check if openaiClient is valid
             if (!openaiClient) {
@@ -1600,7 +1637,7 @@ router.post('/message/stream', userChatLimiter, validate(sendMessageSchema), che
             console.log('[Stream] Generated title:', generatedTitle, 'for session:', sessionIdForTitle);
 
             if (generatedTitle && generatedTitle.length > 0 && generatedTitle !== 'New Chat') {
-              const { error: updateError } = await supabaseClient
+              const { error: updateError } = await dbClient
                 .from('study_sessions')
                 .update({ title: generatedTitle })
                 .eq('id', sessionIdForTitle);
@@ -1615,7 +1652,7 @@ router.post('/message/stream', userChatLimiter, validate(sendMessageSchema), che
               }
 
               // Verify the update by reading back
-              const { data: verifyData } = await supabaseClient
+              const { data: verifyData } = await dbClient
                 .from('study_sessions')
                 .select('title')
                 .eq('id', sessionIdForTitle)
@@ -1657,7 +1694,7 @@ router.post('/message/stream', userChatLimiter, validate(sendMessageSchema), che
 // Get chat history - Optimized with caching
 router.get('/history', async (req, res) => {
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     const userId = req.userId;
     const { page = 1, limit = 20 } = req.query;
     const offset = (page - 1) * limit;
@@ -1680,7 +1717,7 @@ router.get('/history', async (req, res) => {
     console.log(`[Chat History] Cache miss - fetching from DB for user: ${userId}`);
     
     // Use optimized query
-    const { data: sessions, error, count } = await supabase
+    const { data: sessions, error, count } = await db
       .rpc('get_user_chat_sessions', {
         p_user_id: userId,
         p_limit: parseInt(limit),
@@ -1725,16 +1762,19 @@ router.get('/conversation/:conversationId', async (req, res) => {
   const offset = (page - 1) * limit;
   
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     const userId = req.userId;
     
-    // Check cache for session details
+    // Check cache for session details. The cached copy is kept with its owner
+    // and is only ever served to that student: the cache key is the
+    // conversation id alone, and that comes from the request.
     const sessionCacheKey = cacheKeys.sessionDetail(conversationId);
-    let session = sessionCache.get(sessionCacheKey);
-    
+    const cachedSession = sessionCache.get(sessionCacheKey);
+    let session = cachedSession && userId && cachedSession.userId === userId ? cachedSession.session : null;
+
     if (!session) {
       // Verify session ownership
-      const { data: sessionData, error: sessionError } = await supabase
+      const { data: sessionData, error: sessionError } = await db
         .from('study_sessions')
         .select('id, title, created_at')
         .eq('id', conversationId)
@@ -1747,7 +1787,7 @@ router.get('/conversation/:conversationId', async (req, res) => {
       }
       
       session = sessionData;
-      sessionCache.set(sessionCacheKey, session);
+      sessionCache.set(sessionCacheKey, { userId, session });
     }
     
     // Check cache for messages
@@ -1765,13 +1805,13 @@ router.get('/conversation/:conversationId', async (req, res) => {
     }
     
     // Get total message count
-    const { count: totalMessages } = await supabase
+    const { count: totalMessages } = await db
       .from('chat_conversations')
       .select('*', { count: 'exact', head: true })
       .eq('session_id', conversationId);
     
     // Get paginated messages
-    const { data: messages, error: msgError } = await supabase
+    const { data: messages, error: msgError } = await db
       .from('chat_conversations')
       .select('message_id, role, content, created_at')
       .eq('session_id', conversationId)
@@ -1821,7 +1861,7 @@ router.patch('/conversation/:conversationId', async (req, res) => {
   const { title } = req.body;
   
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     const userId = req.userId;
     if (!userId) return res.status(401).json({ error: { message: 'Unauthorized' } });
     
@@ -1829,7 +1869,7 @@ router.patch('/conversation/:conversationId', async (req, res) => {
       return res.status(400).json({ error: { message: 'Title is required' } });
     }
     
-    const { data, error } = await supabase
+    const { data, error } = await db
       .from('study_sessions')
       .update({ 
         title: title.trim()
@@ -1839,6 +1879,10 @@ router.patch('/conversation/:conversationId', async (req, res) => {
       .select()
       .single();
     
+    if (error && (error.code === 'PGRST116' || error.code === '22P02')) {
+      // Not this student's conversation, or it does not exist.
+      return res.status(404).json({ error: { message: 'Conversation not found', code: 'NOT_FOUND' } });
+    }
     if (error) {
       console.error('Error updating conversation title:', error);
       return res.status(500).json({ error: { message: 'Failed to update title' } });
@@ -1860,13 +1904,13 @@ router.delete('/conversation/:conversationId', async (req, res) => {
   const { conversationId } = req.params;
   
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     const userId = req.userId;
     if (!userId) return res.status(401).json({ error: { message: 'Unauthorized' } });
 
     // Verify ownership BEFORE deleting anything, so a user cannot delete another
     // user's messages by guessing a conversation id.
-    const { data: ownedSession, error: ownErr } = await supabase
+    const { data: ownedSession, error: ownErr } = await db
       .from('study_sessions')
       .select('id')
       .eq('id', conversationId)
@@ -1878,14 +1922,14 @@ router.delete('/conversation/:conversationId', async (req, res) => {
     }
 
     // Delete messages first (due to foreign key constraint), scoped to the owner.
-    await supabase
+    await db
       .from('chat_conversations')
       .delete()
       .eq('session_id', conversationId)
       .eq('user_id', userId);
 
     // Then delete the session
-    const { error } = await supabase
+    const { error } = await db
       .from('study_sessions')
       .delete()
       .eq('id', conversationId)
@@ -1922,7 +1966,7 @@ router.post('/process-files', validate(processFilesSchema), async (req, res) => 
   console.log('Processing files for chat context:', fileIds);
   
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     const userId = req.userId;
     if (!userId) return res.status(401).json({ error: { message: 'Unauthorized' } });
     
@@ -1934,7 +1978,7 @@ router.post('/process-files', validate(processFilesSchema), async (req, res) => 
     
     for (const fileId of fileIds) {
       // Get file info
-      const { data: file, error: fileError } = await supabase
+      const { data: file, error: fileError } = await db
         .from('files')
         .select('id, name, type, size')
         .eq('id', fileId)
@@ -1966,20 +2010,13 @@ router.post('/process-files', validate(processFilesSchema), async (req, res) => 
   }
 });
 
-// Cache statistics endpoint (for monitoring)
-router.get('/cache/stats', async (req, res) => {
-  res.json({
-    cache: sessionCache.getStats()
-  });
-});
-
 // Fallback implementation for chat history
 async function fallbackChatHistory(req, res, userId, page, limit) {
-  const supabase = getSupabase();
+  const db = getDb();
   
   console.log('[Chat History] Using fallback implementation');
   
-  const { data: sessions, error } = await supabase
+  const { data: sessions, error } = await db
     .from('study_sessions')
     .select('id, title, subject, created_at, updated_at')
     .eq('user_id', userId)
@@ -1994,7 +2031,7 @@ async function fallbackChatHistory(req, res, userId, page, limit) {
   // Batch fetch last messages using a single query
   const sessionIds = sessions.map(s => s.id);
   
-  const { data: lastMessages } = await supabase
+  const { data: lastMessages } = await db
     .from('chat_conversations')
     .select('session_id, content, created_at')
     .in('session_id', sessionIds)

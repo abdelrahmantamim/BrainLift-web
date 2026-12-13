@@ -1,4 +1,4 @@
-import { getSupabase } from '../config/services.config.js';
+import { getDb } from '../config/services.config.js';
 import logger from '../utils/serverLogger.js';
 import DOMPurify from 'isomorphic-dompurify';
 
@@ -33,21 +33,21 @@ const CONTENT_CATEGORIES = {
 
 class ContentModerationService {
   constructor() {
-    this.supabase = null; // Initialize lazily
+    this.db = null; // Initialize lazily
     this.moderationQueue = [];
     this.processingInterval = null;
   }
 
-  // Lazy initialization of Supabase
-  getSupabaseClient() {
-    if (!this.supabase) {
+  // The database helper, fetched on first use
+  getDbClient() {
+    if (!this.db) {
       try {
-        this.supabase = getSupabase();
+        this.db = getDb();
       } catch (error) {
-        logger.error('ContentModeration', 'Failed to initialize Supabase:', error);
+        logger.error('ContentModeration', 'Failed to get the database helper:', error);
       }
     }
-    return this.supabase;
+    return this.db;
   }
 
   /**
@@ -260,10 +260,10 @@ class ContentModerationService {
    */
   async addToModerationQueue(contentType, contentId, userId, scanResults) {
     try {
-      const supabase = this.getSupabaseClient();
-      if (!supabase) return false;
+      const db = this.getDbClient();
+      if (!db) return false;
       
-      const { error } = await supabase
+      const { error } = await db
         .from('moderation_queue')
         .insert({
           content_type: contentType,
@@ -307,12 +307,12 @@ class ContentModerationService {
    */
   async autoSuspendContent(contentType, contentId, scanResults) {
     try {
-      const supabase = this.getSupabaseClient();
-      if (!supabase) return;
+      const db = this.getDbClient();
+      if (!db) return;
       
       const table = contentType === 'quiz' ? 'quizzes' : 'flashcard_decks';
       
-      const { error } = await supabase
+      const { error } = await db
         .from(table)
         .update({ 
           is_suspended: true,
@@ -325,7 +325,7 @@ class ContentModerationService {
         logger.info('ContentModeration', `Auto-suspended ${contentType} ${contentId} for inappropriate content`);
         
         // Also suspend any share links
-        await supabase
+        await db
           .from('shareable_links')
           .update({
             is_active: false,
@@ -344,11 +344,11 @@ class ContentModerationService {
    */
   async processModerationQueue() {
     try {
-      const supabase = this.getSupabaseClient();
-      if (!supabase) return;
+      const db = this.getDbClient();
+      if (!db) return;
       
       // Get pending items from queue
-      const { data: items, error } = await supabase
+      const { data: items, error } = await db
         .from('moderation_queue')
         .select('id, content_type, content_id, user_id, scan_results, status, severity')
         .eq('status', 'pending')
@@ -363,7 +363,7 @@ class ContentModerationService {
         logger.info('ContentModeration', `Processing moderation item ${item.id}`);
         
         // Update status to reviewed
-        await supabase
+        await db
           .from('moderation_queue')
           .update({ 
             status: 'reviewed',
@@ -380,7 +380,7 @@ class ContentModerationService {
    * Start processing moderation queue
    */
   startProcessing() {
-    // Process queue every 5 minutes (reduced from 30s to save Supabase egress)
+    // Process queue every 5 minutes (reduced from 30s to save database queries)
     this.processingInterval = setInterval(() => {
       this.processModerationQueue();
     }, 5 * 60 * 1000);
@@ -403,7 +403,7 @@ class ContentModerationService {
 // Create singleton instance
 const contentModerationService = new ContentModerationService();
 
-// NOTE: Auto-start disabled to save Supabase egress.
+// NOTE: Auto-start disabled to save database queries.
 // No real moderation queue exists yet (app is pre-launch).
 // Re-enable when the app has real user-generated content to moderate.
 // To start manually: contentModerationService.startProcessing()

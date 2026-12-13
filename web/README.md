@@ -76,7 +76,7 @@ src/
 │   ├── auth/        # Authentication components
 │   ├── layout/      # Layout components (Sidebar, Header, etc.)
 │   ├── common/      # Shared components
-│   ├── chat/        # Chat-related components
+│   ├── chat/        # Tutor components (route /chat)
 │   ├── quiz/        # Quiz components
 │   ├── flashcards/  # Flashcard components
 │   └── files/       # File management components
@@ -111,7 +111,7 @@ The foundation is set up with:
 
 To continue development:
 1. Implement the authentication forms functionality
-2. Build out the core features (Chat, Files, Quizzes, Flashcards)
+2. Build out the core features (Tutor, Files, Quizzes, Flashcards)
 3. Add real-time features with WebSocket
 4. Implement file upload functionality
 5. Add PWA support for mobile-like experience

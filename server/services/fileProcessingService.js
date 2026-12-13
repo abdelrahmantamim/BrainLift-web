@@ -30,9 +30,14 @@ export async function processFile(buffer, mimeType, filename) {
       const fullText = result.fullText || result.text || '';
       if (fullText) {
         result.chunks = createSemanticChunks(fullText);
-      } else {
-        throw new Error('No text content extracted from file');
       }
+    }
+
+    // Only real content leaves this function: error and placeholder chunks are
+    // dropped, and a file with nothing readable is an error, not an empty success.
+    result.chunks = fileProcessor.sanitizeChunks(result.chunks);
+    if (fileProcessor.usableTextLength(result.chunks) === 0) {
+      throw new fileProcessor.TextExtractionError(fileProcessor.noTextMessage(mimeType), { fileName: filename });
     }
 
     return {

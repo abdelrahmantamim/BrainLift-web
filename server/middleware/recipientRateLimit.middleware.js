@@ -1,4 +1,4 @@
-import { getSupabase } from '../config/services.config.js';
+import { getDb } from '../config/services.config.js';
 import logger from '../utils/serverLogger.js';
 
 // Configuration
@@ -29,10 +29,10 @@ export const checkRecipientNotificationLimit = async (recipientEmail) => {
   const oneDayAgo = new Date(now - COOLDOWN_PERIOD_MS).toISOString();
   
   try {
-    const supabase = getSupabase();
+    const db = getDb();
     
     // Check daily limit across all senders
-    const { count: dailyCount } = await supabase
+    const { count: dailyCount } = await db
       .from('share_tracking')
       .select('*', { count: 'exact', head: true })
       .eq('recipient_email', recipientEmail)
@@ -50,7 +50,7 @@ export const checkRecipientNotificationLimit = async (recipientEmail) => {
     }
     
     // Check hourly limit for burst protection
-    const { count: hourlyCount } = await supabase
+    const { count: hourlyCount } = await db
       .from('share_tracking')
       .select('*', { count: 'exact', head: true })
       .eq('recipient_email', recipientEmail)
@@ -130,7 +130,7 @@ export const recipientRateLimitMiddleware = async (req, res, next) => {
  * Get recipient notification statistics (for admin dashboard)
  */
 export const getRecipientStats = async (recipientEmail) => {
-  const supabase = getSupabase();
+  const db = getDb();
   const now = new Date();
   
   const [
@@ -139,7 +139,7 @@ export const getRecipientStats = async (recipientEmail) => {
     { data: recentSenders }
   ] = await Promise.all([
     // Total in last 24 hours
-    supabase
+    db
       .from('share_tracking')
       .select('*', { count: 'exact', head: true })
       .eq('recipient_email', recipientEmail)
@@ -147,7 +147,7 @@ export const getRecipientStats = async (recipientEmail) => {
       .gte('shared_at', new Date(now - 24 * 60 * 60 * 1000).toISOString()),
       
     // Total in last hour
-    supabase
+    db
       .from('share_tracking')
       .select('*', { count: 'exact', head: true })
       .eq('recipient_email', recipientEmail)
@@ -155,7 +155,7 @@ export const getRecipientStats = async (recipientEmail) => {
       .gte('shared_at', new Date(now - 60 * 60 * 1000).toISOString()),
       
     // Recent senders
-    supabase
+    db
       .from('share_tracking')
       .select('sender_id, shared_at')
       .eq('recipient_email', recipientEmail)

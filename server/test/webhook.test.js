@@ -9,7 +9,7 @@ process.env.REVENUECAT_WEBHOOK_AUTH_KEY = AUTH_KEY;
 let lastUpdate = null;
 let updateCount = 0;
 let failNextUpdates = 0; // when > 0, updates resolve with an error
-const supabaseMock = {
+const dbMock = {
   from: vi.fn(() => {
     const chain = {};
     chain.update = vi.fn((vals) => { lastUpdate = vals; updateCount += 1; return chain; });
@@ -26,7 +26,7 @@ const supabaseMock = {
 };
 
 vi.mock('../config/services.config.js', () => ({
-  getSupabase: () => supabaseMock,
+  getDb: () => dbMock,
 }));
 
 const { default: webhookRouter } = await import('../routes/webhook.routes.js');
@@ -107,7 +107,7 @@ describe('RevenueCat webhook — fail closed without key', () => {
   it('returns 500 when REVENUECAT_WEBHOOK_AUTH_KEY is unset', async () => {
     vi.resetModules();
     delete process.env.REVENUECAT_WEBHOOK_AUTH_KEY;
-    vi.doMock('../config/services.config.js', () => ({ getSupabase: () => supabaseMock }));
+    vi.doMock('../config/services.config.js', () => ({ getDb: () => dbMock }));
     const mod = await import('../routes/webhook.routes.js');
     const app = express();
     app.use(express.json());

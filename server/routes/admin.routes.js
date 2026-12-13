@@ -1,5 +1,5 @@
 import express from 'express';
-import { requireAdminAuth } from '../middleware/adminAuth.middleware.js';
+import { requireAdmin } from '../middleware/auth.middleware.js';
 import adminRateLimitRouter from './admin-ratelimit.routes.js';
 import adminAuthRouter from './admin-auth.routes.js';
 import adminModelsRouter from './admin-models.routes.js';
@@ -9,14 +9,22 @@ import adminNotificationsRouter from './admin-notifications.routes.js';
 import adminFilesRouter from './admin-files.routes.js';
 import adminServerRouter from './admin-server.routes.js';
 import adminSubscriptionLimitsRouter from './admin-subscription-limits.routes.js';
+import adminModerationRouter from './admin-moderation.routes.js';
+import adminViralRouter from './admin-viral.routes.js';
+import adminCircuitBreakerRouter from './admin-circuit-breaker.routes.js';
 
 const router = express.Router();
 
-// Admin auth routes (public - no requireAdminAuth)
+// Signing in and out is the only part of /api/admin reachable without being
+// an administrator.
 router.use('/auth', adminAuthRouter);
 
-// Admin health check (protected)
-router.get('/health', requireAdminAuth, (req, res) => {
+// Everything below — including any admin router added later — requires a
+// signed-in session whose user has role 'admin' in the database right now.
+// The check sits here, once, so no router can be mounted without it.
+router.use(requireAdmin);
+
+router.get('/health', (req, res) => {
   res.json({ 
     status: 'ok', 
     message: 'Admin routes active',
@@ -28,20 +36,18 @@ router.get('/health', requireAdminAuth, (req, res) => {
   });
 });
 
-// Protected admin routes - all require admin authentication
-router.use('/models', requireAdminAuth, adminModelsRouter);
-router.use('/users', requireAdminAuth, adminUsersRouter);
-router.use('/stats', requireAdminAuth, adminStatsRouter);
-router.use('/notifications', requireAdminAuth, adminNotificationsRouter);
-router.use('/files', requireAdminAuth, adminFilesRouter);
-router.use('/server', requireAdminAuth, adminServerRouter);
+router.use('/models', adminModelsRouter);
+router.use('/users', adminUsersRouter);
+router.use('/stats', adminStatsRouter);
+router.use('/notifications', adminNotificationsRouter);
+router.use('/files', adminFilesRouter);
+router.use('/server', adminServerRouter);
+router.use('/subscription-limits', adminSubscriptionLimitsRouter);
+router.use('/moderation', adminModerationRouter);
+router.use('/viral', adminViralRouter);
+router.use('/circuit-breaker', adminCircuitBreakerRouter);
 
-// Subscription limits management (protected)
-router.use('/subscription-limits', requireAdminAuth, adminSubscriptionLimitsRouter);
-
-// Include rate limit management routes (protected)
-router.use('/', requireAdminAuth, adminRateLimitRouter);
-
-// All other admin routes should use requireAdminAuth middleware
+// Rate limit management lives at the router root
+router.use('/', adminRateLimitRouter);
 
 export default router;

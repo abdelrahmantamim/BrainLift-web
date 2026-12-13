@@ -1,7 +1,21 @@
 import logger from '../utils/serverLogger.js';
+import { isDbUnavailable, sendDbUnavailable } from '../db/http.js';
 
 // Error sanitization middleware
 export const sanitizeError = (err, req, res, next) => {
+  // The response has started (streaming): nothing can be rewritten, let Express close it.
+  if (res.headersSent) {
+    return next(err);
+  }
+
+  // The database cannot be reached right now. This is not the caller's fault
+  // and not an application error: answer 503 + Retry-After so clients retry
+  // and keep their session, and keep the noise out of the error log.
+  if (isDbUnavailable(err)) {
+    logger.warn('Database', `Unavailable while handling ${req.method} ${req.path}`);
+    return sendDbUnavailable(res);
+  }
+
   // Log full error for debugging
   logger.error('Error', {
     message: err.message,
@@ -65,6 +79,11 @@ export const sanitizeError = (err, req, res, next) => {
       message: 'Token expired',
       code: 'TOKEN_EXPIRED',
       status: 401
+    },
+    'AiUnavailableError': {
+      message: 'AI features are not configured on this server.',
+      code: 'AI_NOT_CONFIGURED',
+      status: 503
     }
   };
 

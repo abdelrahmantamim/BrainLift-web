@@ -62,10 +62,10 @@ class PushNotificationServiceWithCircuitBreaker {
    */
   async queueNotification(userId, notification) {
     try {
-      const { getSupabase } = await import('../config/services.config.js');
-      const supabase = getSupabase();
+      const { getDb } = await import('../config/services.config.js');
+      const db = getDb();
       
-      await supabase.from('notification_queue').insert({
+      await db.from('notification_queue').insert({
         user_id: userId,
         notification: notification,
         status: 'pending',
@@ -82,11 +82,11 @@ class PushNotificationServiceWithCircuitBreaker {
    */
   async processQueuedNotifications() {
     try {
-      const { getSupabase } = await import('../config/services.config.js');
-      const supabase = getSupabase();
+      const { getDb } = await import('../config/services.config.js');
+      const db = getDb();
       
       // Get pending notifications
-      const { data: notifications, error } = await supabase
+      const { data: notifications, error } = await db
         .from('notification_queue')
         .select('*')
         .eq('status', 'pending')
@@ -102,13 +102,13 @@ class PushNotificationServiceWithCircuitBreaker {
           await this.sendNotification(item.user_id, item.notification);
           
           // Mark as sent
-          await supabase
+          await db
             .from('notification_queue')
             .update({ status: 'sent', sent_at: new Date().toISOString() })
             .eq('id', item.id);
         } catch (error) {
           // Increment retry count
-          await supabase
+          await db
             .from('notification_queue')
             .update({ 
               retry_count: item.retry_count + 1,

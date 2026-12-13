@@ -6,8 +6,8 @@ const { v4: uuidv4 } = require('uuid');
 
 class MarkItDownService {
   constructor() {
-    // Check for MarkItDown in common locations
-    this.markitdownPath = process.env.MARKITDOWN_PATH || '/Users/abdelrahmantamim/.local/bin/markitdown';
+    // MARKITDOWN_PATH points at the executable; without it, the one on PATH is used.
+    this.markitdownPath = process.env.MARKITDOWN_PATH || 'markitdown';
     this.pythonPath = process.env.PYTHON_PATH || 'python3';
     this.serviceName = 'MarkItDown';
     this.isAvailable = null;
@@ -133,9 +133,12 @@ class MarkItDownService {
         throw new Error('MarkItDown service is not available');
       }
 
-      // Create temporary file
+      // Create temporary file. Only the extension comes from the uploaded name
+      // (MarkItDown picks its converter by it): the name itself is user input
+      // and must not be able to steer where the file is written.
       const tempDir = os.tmpdir();
-      const tempFileName = `${uuidv4()}_${fileName}`;
+      const extension = path.extname(String(fileName || '')).replace(/[^.a-zA-Z0-9]/g, '').slice(0, 16);
+      const tempFileName = `${uuidv4()}${extension}`;
       const tempFilePath = path.join(tempDir, tempFileName);
 
       // Write buffer to temp file

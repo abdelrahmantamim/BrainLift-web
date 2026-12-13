@@ -1,12 +1,14 @@
 // Playground Design System - "Claymorphism" Theme Tokens
 // Based on LandingDesign4 aesthetic: warm, playful, colorful
 
+// The colours mirror the --pg-* variables in src/index.css; the test next to
+// this file fails if the two drift apart or secondary text drops below WCAG AA.
 export const playgroundColors = {
   light: {
     bgCream: '#FFF8F0',
     cardWhite: '#FFFFFF',
     textPrimary: '#2D2D2D',
-    textSecondary: '#7A7A7A',
+    textSecondary: '#666666',
     coral: '#FF6B6B',
     yellow: '#FFD93D',
     teal: '#4ECDC4',
@@ -24,7 +26,7 @@ export const playgroundColors = {
     teal: '#5FE0D8',
     lilac: '#D4BEE8',
     navy: '#D4CCE8',
-    indigo: '#7C6FF6',
+    indigo: '#8B80F8',
   },
 } as const;
 

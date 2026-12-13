@@ -10,9 +10,8 @@
     "esModuleInterop": true,
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true,
-    "resolveJsonModule": true,
     "moduleResolution": "node"
   },
-  "include": ["types/**/*", "utils/**/*"],
+  "include": ["index.ts", "types/**/*.ts"],
   "exclude": ["node_modules", "dist"]
 }

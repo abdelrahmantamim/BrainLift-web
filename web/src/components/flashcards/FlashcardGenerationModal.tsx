@@ -1,338 +1,316 @@
-import React, { useState } from 'react';
-import ReactDOM from 'react-dom';
-import { X, Sparkles, FileText, StickyNote, Loader2 } from 'lucide-react';
-import { useForm } from 'react-hook-form';
-import { zodResolver } from '@hookform/resolvers/zod';
-import { z } from 'zod';
-import { cn } from '@/lib/utils';
-import { flashcardService } from '@/services/flashcard.service';
-import { fileService } from '@/services/file.service';
-import { useFlashcardStore } from '@/store/flashcardStore';
+import React, { useEffect, useState } from 'react';
+import { FileText, Loader2, Sparkles, StickyNote } from 'lucide-react';
 import toast from 'react-hot-toast';
+import { sync, useOnline } from '@/sync';
+import { OfflineNotice } from '@/components/sync/OfflineNotice';
+import { cn } from '@/lib/utils';
+import { describeGenerationFailure, flashcardService } from '@/services/flashcard.service';
+import { fileService } from '@/services/file.service';
 import { checkAndGate, invalidateCache } from '@/utils/limits';
-
-const flashcardGenerationSchema = z.object({
-  mode: z.enum(['files', 'topic', 'notes']),
-  topic: z.string().optional().transform(v => v === '' ? undefined : v).pipe(z.string().min(3, 'Topic must be at least 3 characters').optional()),
-  fileIds: z.array(z.string()).optional(),
-  notes: z.string().optional().transform(v => v === '' ? undefined : v).pipe(z.string().min(10, 'Notes must be at least 10 characters').optional()),
-  cardCount: z.number().min(5, 'Minimum 5 cards').max(15, 'Maximum 15 cards').optional(),
-  additionalContext: z.string().optional(),
-});
-
-type FlashcardGenerationForm = z.infer<typeof flashcardGenerationSchema>;
+import { Dialog } from './Dialog';
+import { MAX_CARDS, MIN_CARDS, validateGeneration, type GenerationMode, type GenerationProblems } from './generationForm';
 
 interface FlashcardGenerationModalProps {
   isOpen: boolean;
   onClose: () => void;
   preselectedFileId?: string | null;
-  defaultMode?: 'topic' | 'files' | 'notes';
+  defaultMode?: GenerationMode;
 }
 
-export const FlashcardGenerationModal: React.FC<FlashcardGenerationModalProps> = ({
-  isOpen,
-  onClose,
-  preselectedFileId,
-  defaultMode,
-}) => {
-  const [mode, setMode] = useState<'files' | 'topic' | 'notes'>(preselectedFileId ? 'files' : (defaultMode || 'topic'));
-  const [files, setFiles] = useState<Array<{ id: string; name: string }>>([]);
-  const [isLoading, setIsLoading] = useState(false);
-  const [loadingFiles, setLoadingFiles] = useState(false);
-  const fetchDecks = useFlashcardStore((state) => state.fetchDecks);
-  const portalContainerRef = React.useRef<HTMLDivElement | null>(null);
+const MODES: Array<{ mode: GenerationMode; title: string; hint: string; icon: typeof Sparkles; active: string }> = [
+  { mode: 'topic', title: 'From a topic', hint: 'AI writes cards about a topic', icon: Sparkles, active: 'bg-pg-coral/20' },
+  { mode: 'files', title: 'From files', hint: 'Cards from your documents', icon: FileText, active: 'bg-pg-teal/20' },
+  { mode: 'notes', title: 'From notes', hint: 'Turn pasted notes into cards', icon: StickyNote, active: 'bg-pg-lilac/20' },
+];
 
-  React.useEffect(() => {
-    const el = document.createElement('div');
-    document.body.appendChild(el);
-    portalContainerRef.current = el;
+const FIELD = 'input-auth w-full';
+
+/**
+ * Generate a deck with AI, from a topic, from uploaded files or from pasted
+ * notes. This is one of the few things that need a connection: offline it
+ * says so and cannot be submitted. The new deck arrives through sync.
+ */
+export const FlashcardGenerationModal: React.FC<FlashcardGenerationModalProps> = (props) => {
+  // Mounted only while open, so every opening starts from a clean form.
+  if (!props.isOpen) return null;
+  return <GenerationDialog {...props} />;
+};
+
+const GenerationDialog: React.FC<FlashcardGenerationModalProps> = ({ onClose, preselectedFileId, defaultMode }) => {
+  const online = useOnline();
+  const [mode, setMode] = useState<GenerationMode>(preselectedFileId ? 'files' : (defaultMode ?? 'topic'));
+  const [topic, setTopic] = useState('');
+  const [notes, setNotes] = useState('');
+  const [fileIds, setFileIds] = useState<string[]>(preselectedFileId ? [preselectedFileId] : []);
+  const [cardCount, setCardCount] = useState('10');
+  const [additionalContext, setAdditionalContext] = useState('');
+  const [files, setFiles] = useState<Array<{ id: string; name: string }> | null>(null);
+  const [filesFailed, setFilesFailed] = useState(false);
+  const [problems, setProblems] = useState<GenerationProblems>({});
+  const [failure, setFailure] = useState<string | null>(null);
+  const [generating, setGenerating] = useState(false);
+
+  // The file list is only needed (and only fetched) for "From files".
+  useEffect(() => {
+    if (mode !== 'files' || files !== null || !online) return undefined;
+    let cancelled = false;
+    setFilesFailed(false);
+    fileService
+      .getFiles()
+      .then((userFiles) => {
+        if (!cancelled) setFiles(userFiles.map((file) => ({ id: file.id, name: file.fileName })));
+      })
+      .catch(() => {
+        if (!cancelled) setFilesFailed(true);
+      });
     return () => {
-      document.body.removeChild(el);
+      cancelled = true;
     };
-  }, []);
+  }, [mode, files, online]);
 
-  const { register, handleSubmit, formState: { errors }, setValue, watch } = useForm<FlashcardGenerationForm>({
-    resolver: zodResolver(flashcardGenerationSchema),
-    defaultValues: {
-      mode: preselectedFileId ? 'files' : (defaultMode || 'topic'),
-      cardCount: 10,
-      fileIds: preselectedFileId ? [preselectedFileId] : [],
-    },
-  });
-
-  // Load files when switching to files mode
-  React.useEffect(() => {
-    if (mode === 'files' && files.length === 0) {
-      loadFiles();
-    }
-  }, [mode, files.length]);
-
-  // Set preselected file and mode when modal opens
-  React.useEffect(() => {
-    if (isOpen) {
-      if (preselectedFileId) {
-        setMode('files');
-        setValue('mode', 'files');
-        setValue('fileIds', [preselectedFileId]);
-      } else if (defaultMode) {
-        setMode(defaultMode);
-        setValue('mode', defaultMode);
-      }
-    }
-  }, [preselectedFileId, defaultMode, isOpen, setValue]);
-
-  const loadFiles = async () => {
-    setLoadingFiles(true);
-    try {
-      const userFiles = await fileService.getFiles();
-      setFiles(userFiles.map(f => ({ id: f.id, name: f.fileName })));
-    } catch {
-      toast.error('Failed to load files');
-    } finally {
-      setLoadingFiles(false);
-    }
+  const chooseMode = (next: GenerationMode) => {
+    setMode(next);
+    // What was wrong with one mode says nothing about another.
+    setProblems({});
+    setFailure(null);
   };
 
-  const onSubmit = async (data: FlashcardGenerationForm) => {
+  const handleSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (generating || !online) return;
+    const found = validateGeneration({ mode, topic, notes, fileIds, cardCount });
+    setProblems(found);
+    setFailure(null);
+    if (Object.keys(found).length > 0) return;
     if (!(await checkAndGate('flashcard', 'flashcard_generation'))) return;
 
-    setIsLoading(true);
+    setGenerating(true);
     try {
-      const params = {
+      await flashcardService.generateFlashcards({
         mode,
-        topic: mode === 'topic' ? data.topic : undefined,
-        fileIds: mode === 'files' ? data.fileIds : undefined,
-        notes: mode === 'notes' ? data.notes : undefined,
-        cardCount: data.cardCount,
-        additionalContext: data.additionalContext,
-      };
-
-      await flashcardService.generateFlashcards(params);
+        topic: mode === 'topic' ? topic.trim() : undefined,
+        fileIds: mode === 'files' ? fileIds : undefined,
+        notes: mode === 'notes' ? notes.trim() : undefined,
+        cardCount: Number(cardCount),
+        additionalContext: additionalContext.trim() || undefined,
+      });
       invalidateCache();
-      toast.success('Flashcard deck generated successfully!');
-      setIsLoading(false);
+      // The deck was made on the server; bring it to this device now.
+      sync.requestSync();
+      toast.success('Flashcard deck generated!');
       onClose();
-      await fetchDecks();
-    } catch {
-      toast.error('Failed to generate flashcards');
-      setIsLoading(false);
+    } catch (error) {
+      // Shown here, next to the form it is about (no second toast).
+      setFailure(describeGenerationFailure(error).message);
+    } finally {
+      setGenerating(false);
     }
   };
 
-  if (!isOpen || !portalContainerRef.current) return null;
+  const close = () => {
+    if (!generating) onClose();
+  };
 
-  return ReactDOM.createPortal(
-    <div className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-      <div className="border-3 border-pg-navy rounded-2xl bg-pg-surface shadow-clay-coral max-w-2xl w-full max-h-[90vh] overflow-hidden flex flex-col">
-        {/* Header */}
-        <div className="flex items-center justify-between p-6 border-b-2 border-pg-navy">
-          <h2 className="text-2xl font-heading text-pg-navy flex items-center gap-2">
-            <Sparkles className="w-6 h-6 text-pg-coral" />
-            Create Flashcard Deck
-          </h2>
-          <button
-            onClick={onClose}
-            disabled={isLoading}
-            className="p-2 rounded-lg hover:bg-pg-cream transition-colors disabled:opacity-50"
-          >
-            <X className="w-5 h-5" />
-          </button>
-        </div>
+  return (
+    <Dialog title="Generate flashcards" onClose={close} testId="generate-dialog" widthClassName="max-w-2xl">
+      <form onSubmit={(event) => void handleSubmit(event)} noValidate data-mode={mode}>
+        {!online && <OfflineNotice feature="Generating flashcards" className="mb-4" />}
 
-        {/* Content */}
-        <form onSubmit={handleSubmit(onSubmit)} className="flex-1 overflow-y-auto p-6">
-          {/* Mode Selection */}
-          <div className="mb-6">
-            <label className="block text-sm font-body font-medium text-pg-navy mb-3">Creation Mode</label>
-            <div className="grid grid-cols-3 gap-3">
+        <fieldset className="mb-5 min-w-0">
+          <legend className="mb-2 font-body text-sm font-medium text-pg-navy">Make cards</legend>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            {MODES.map(({ mode: option, title, hint, icon: Icon, active }) => (
               <button
+                key={option}
                 type="button"
-                onClick={() => {
-                  setMode('topic');
-                  setValue('mode', 'topic');
-                }}
+                data-testid={`generate-mode-${option}`}
+                aria-pressed={mode === option}
+                onClick={() => chooseMode(option)}
                 className={cn(
-                  "p-4 rounded-xl border-2 border-pg-navy transition-all duration-200 font-body",
-                  mode === 'topic'
-                    ? "bg-pg-coral/20"
-                    : "bg-pg-surface hover:bg-pg-cream"
+                  'flex min-w-0 items-center gap-3 rounded-xl border-2 border-pg-navy p-3 text-left font-body transition-colors sm:flex-col sm:items-center sm:text-center',
+                  mode === option ? active : 'bg-pg-surface hover:bg-pg-cream',
                 )}
               >
-                <Sparkles className="w-6 h-6 mx-auto mb-2 text-pg-coral" />
-                <p className="font-heading text-pg-navy">From Topic</p>
-                <p className="text-sm text-pg-text-secondary mt-1">AI generates from topic</p>
+                <Icon className="h-6 w-6 shrink-0 text-pg-text" aria-hidden="true" />
+                <span className="min-w-0">
+                  <span className="block font-heading text-pg-navy">{title}</span>
+                  <span className="block text-sm text-pg-text-secondary">{hint}</span>
+                </span>
               </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setMode('files');
-                  setValue('mode', 'files');
-                }}
-                className={cn(
-                  "p-4 rounded-xl border-2 border-pg-navy transition-all duration-200 font-body",
-                  mode === 'files'
-                    ? "bg-pg-teal/20"
-                    : "bg-pg-surface hover:bg-pg-cream"
-                )}
-              >
-                <FileText className="w-6 h-6 mx-auto mb-2 text-pg-teal" />
-                <p className="font-heading text-pg-navy">From Files</p>
-                <p className="text-sm text-pg-text-secondary mt-1">Extract from documents</p>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setMode('notes');
-                  setValue('mode', 'notes');
-                }}
-                className={cn(
-                  "p-4 rounded-xl border-2 border-pg-navy transition-all duration-200 font-body",
-                  mode === 'notes'
-                    ? "bg-pg-lilac/20"
-                    : "bg-pg-surface hover:bg-pg-cream"
-                )}
-              >
-                <StickyNote className="w-6 h-6 mx-auto mb-2 text-pg-lilac" />
-                <p className="font-heading text-pg-navy">From Notes</p>
-                <p className="text-sm text-pg-text-secondary mt-1">Convert notes to cards</p>
-              </button>
-            </div>
+            ))}
           </div>
+        </fieldset>
 
-          {/* Topic Input */}
-          {mode === 'topic' && (
-            <div className="mb-6">
-              <label className="block text-sm font-body font-medium text-pg-navy mb-2">Topic *</label>
-              <input
-                {...register('topic')}
-                placeholder="e.g., Spanish Vocabulary, Human Anatomy, JavaScript Concepts"
-                className="w-full px-4 py-3 bg-pg-surface border-2 border-pg-navy rounded-xl focus:outline-none focus:ring-2 focus:ring-pg-coral font-body"
-              />
-              {errors.topic && (
-                <p className="text-pg-coral text-sm mt-1 font-body">{errors.topic.message}</p>
-              )}
-            </div>
-          )}
-
-          {/* File Selection */}
-          {mode === 'files' && (
-            <div className="mb-6">
-              <label className="block text-sm font-body font-medium text-pg-navy mb-2">Select Files *</label>
-              {loadingFiles ? (
-                <div className="flex items-center justify-center py-8">
-                  <Loader2 className="w-6 h-6 animate-spin text-pg-teal" />
-                </div>
-              ) : files.length === 0 ? (
-                <p className="text-pg-text-secondary text-center py-8 font-body">No files uploaded yet</p>
-              ) : (
-                <div className="space-y-2 max-h-40 overflow-y-auto">
-                  {files.map((file) => (
-                    <label
-                      key={file.id}
-                      className="flex items-center gap-3 p-3 bg-pg-navy/5 border-2 border-pg-navy rounded-xl hover:bg-pg-cream cursor-pointer transition-colors"
-                    >
-                      <input
-                        type="checkbox"
-                        value={file.id}
-                        checked={(watch('fileIds') || []).includes(file.id)}
-                        onChange={(e) => {
-                          const currentIds = watch('fileIds') || [];
-                          if (e.target.checked) {
-                            setValue('fileIds', [...currentIds, file.id]);
-                          } else {
-                            setValue('fileIds', currentIds.filter(id => id !== file.id));
-                          }
-                        }}
-                        className="w-4 h-4 rounded accent-pg-teal"
-                      />
-                      <span className="flex-1 font-body text-pg-navy">{file.name}</span>
-                    </label>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Notes Input */}
-          {mode === 'notes' && (
-            <div className="mb-6">
-              <label className="block text-sm font-body font-medium text-pg-navy mb-2">Lecture Notes *</label>
-              <textarea
-                {...register('notes')}
-                placeholder="Paste your lecture notes here..."
-                rows={6}
-                className="w-full px-4 py-3 bg-pg-surface border-2 border-pg-navy rounded-xl focus:outline-none focus:ring-2 focus:ring-pg-coral resize-none font-body"
-              />
-              {errors.notes && (
-                <p className="text-pg-coral text-sm mt-1 font-body">{errors.notes.message}</p>
-              )}
-              <p className="text-sm text-pg-text-secondary mt-1 font-body">
-                AI will extract key concepts and create flashcards from your notes
-              </p>
-            </div>
-          )}
-
-          {/* Card Count */}
-          <div className="mb-6">
-            <label className="block text-sm font-body font-medium text-pg-navy mb-2">Number of Cards</label>
+        {mode === 'topic' && (
+          <div className="mb-5">
+            <label htmlFor="generate-topic" className="mb-2 block font-body text-sm font-medium text-pg-navy">
+              Topic *
+            </label>
             <input
-              type="number"
-              {...register('cardCount', { valueAsNumber: true })}
-              min={5}
-              max={15}
-              className="w-full px-4 py-3 bg-pg-surface border-2 border-pg-navy rounded-xl focus:outline-none focus:ring-2 focus:ring-pg-coral font-body"
+              id="generate-topic"
+              type="text"
+              data-testid="generate-topic"
+              value={topic}
+              onChange={(event) => setTopic(event.target.value)}
+              placeholder="e.g., Spanish vocabulary, human anatomy, JavaScript concepts"
+              aria-invalid={!!problems.topic}
+              className={cn(FIELD, problems.topic && 'border-red-500')}
             />
-            {errors.cardCount ? (
-              <p className="text-pg-coral text-sm mt-1 font-body">{errors.cardCount.message}</p>
-            ) : (
-              <p className="text-sm text-pg-text-secondary mt-1 font-body">Between 5 and 15 cards</p>
+            {problems.topic && (
+              <p role="alert" data-testid="generate-problem" className="mt-1 font-body text-sm text-pg-coral">
+                {problems.topic}
+              </p>
             )}
           </div>
+        )}
 
-          {/* Additional Context */}
-          <div className="mb-6">
-            <label className="block text-sm font-body font-medium text-pg-navy mb-2">Additional Context (Optional)</label>
-            <textarea
-              {...register('additionalContext')}
-              placeholder="Any specific focus areas or instructions..."
-              rows={3}
-              className="w-full px-4 py-3 bg-pg-surface border-2 border-pg-navy rounded-xl focus:outline-none focus:ring-2 focus:ring-pg-coral resize-none font-body"
-            />
+        {mode === 'files' && (
+          <div className="mb-5">
+            <p id="generate-files-label" className="mb-2 font-body text-sm font-medium text-pg-navy">
+              Files *
+            </p>
+            {!online && files === null ? (
+              <p className="py-4 text-center font-body text-sm text-pg-text-secondary">Your files are listed when you are back online.</p>
+            ) : filesFailed ? (
+              <p className="py-4 text-center font-body text-sm text-pg-text-secondary">
+                Your files could not be loaded.{' '}
+                <button type="button" onClick={() => setFiles(null)} className="font-semibold text-pg-text underline">
+                  Try again
+                </button>
+              </p>
+            ) : files === null ? (
+              <div className="flex items-center justify-center py-6" aria-busy="true">
+                <Loader2 className="h-6 w-6 animate-spin text-pg-text-secondary" aria-hidden="true" />
+              </div>
+            ) : files.length === 0 ? (
+              <p className="py-4 text-center font-body text-sm text-pg-text-secondary">No files uploaded yet.</p>
+            ) : (
+              <ul aria-labelledby="generate-files-label" className="max-h-48 space-y-2 overflow-y-auto">
+                {files.map((file) => (
+                  <li key={file.id}>
+                    <label className="flex min-w-0 cursor-pointer items-center gap-3 rounded-xl border-2 border-pg-border bg-pg-surface p-3 transition-colors hover:bg-pg-cream">
+                      <input
+                        type="checkbox"
+                        data-testid="generate-file"
+                        checked={fileIds.includes(file.id)}
+                        onChange={(event) =>
+                          setFileIds((current) =>
+                            event.target.checked ? [...current.filter((id) => id !== file.id), file.id] : current.filter((id) => id !== file.id),
+                          )
+                        }
+                        className="h-4 w-4 shrink-0 rounded accent-pg-teal"
+                      />
+                      <span className="min-w-0 flex-1 break-words font-body text-pg-text [overflow-wrap:anywhere]">{file.name}</span>
+                    </label>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {problems.fileIds && (
+              <p role="alert" data-testid="generate-problem" className="mt-1 font-body text-sm text-pg-coral">
+                {problems.fileIds}
+              </p>
+            )}
           </div>
-        </form>
+        )}
 
-        {/* Footer */}
-        <div className="flex items-center justify-end gap-3 p-6 border-t-2 border-pg-navy">
-          <button
-            type="button"
-            onClick={onClose}
-            disabled={isLoading}
-            className="px-4 py-2 border-2 border-pg-navy rounded-xl bg-pg-surface hover:bg-pg-cream transition-colors disabled:opacity-50 font-body"
-          >
+        {mode === 'notes' && (
+          <div className="mb-5">
+            <label htmlFor="generate-notes" className="mb-2 block font-body text-sm font-medium text-pg-navy">
+              Notes *
+            </label>
+            <textarea
+              id="generate-notes"
+              data-testid="generate-notes"
+              value={notes}
+              onChange={(event) => setNotes(event.target.value)}
+              placeholder="Paste your notes here…"
+              rows={6}
+              aria-invalid={!!problems.notes}
+              className={cn(FIELD, 'resize-y', problems.notes && 'border-red-500')}
+            />
+            {problems.notes ? (
+              <p role="alert" data-testid="generate-problem" className="mt-1 font-body text-sm text-pg-coral">
+                {problems.notes}
+              </p>
+            ) : (
+              <p className="mt-1 font-body text-sm text-pg-text-secondary">The key ideas in your notes become cards.</p>
+            )}
+          </div>
+        )}
+
+        <div className="mb-5">
+          <label htmlFor="generate-count" className="mb-2 block font-body text-sm font-medium text-pg-navy">
+            Number of cards
+          </label>
+          <input
+            id="generate-count"
+            type="number"
+            inputMode="numeric"
+            data-testid="generate-count"
+            value={cardCount}
+            min={MIN_CARDS}
+            max={MAX_CARDS}
+            onChange={(event) => setCardCount(event.target.value)}
+            aria-invalid={!!problems.cardCount}
+            className={cn(FIELD, problems.cardCount && 'border-red-500')}
+          />
+          {problems.cardCount ? (
+            <p role="alert" data-testid="generate-problem" className="mt-1 font-body text-sm text-pg-coral">
+              {problems.cardCount}
+            </p>
+          ) : (
+            <p className="mt-1 font-body text-sm text-pg-text-secondary">
+              Between {MIN_CARDS} and {MAX_CARDS} cards
+            </p>
+          )}
+        </div>
+
+        <div className="mb-5">
+          <label htmlFor="generate-context" className="mb-2 block font-body text-sm font-medium text-pg-navy">
+            Anything to focus on? (optional)
+          </label>
+          <textarea
+            id="generate-context"
+            data-testid="generate-context"
+            value={additionalContext}
+            onChange={(event) => setAdditionalContext(event.target.value)}
+            placeholder="Specific areas or instructions…"
+            rows={2}
+            className={cn(FIELD, 'resize-y')}
+          />
+        </div>
+
+        {failure && (
+          <p role="alert" data-testid="generate-error" className="mb-4 rounded-xl border-2 border-pg-coral bg-pg-coral/10 px-3 py-2 font-body text-sm text-pg-text">
+            {failure}
+          </p>
+        )}
+
+        <div className="flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
+          <button type="button" onClick={close} disabled={generating} className="pg-btn pg-btn-outline justify-center disabled:opacity-50">
             Cancel
           </button>
           <button
-            onClick={handleSubmit(onSubmit)}
-            disabled={isLoading}
-            className="btn-gradient disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
+            type="submit"
+            data-testid="generate-submit"
+            disabled={generating || !online}
+            className="pg-btn pg-btn-coral justify-center disabled:cursor-not-allowed disabled:opacity-50"
           >
-            {isLoading ? (
+            {generating ? (
               <>
-                <Loader2 className="w-4 h-4 animate-spin" />
-                Creating...
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                Generating…
               </>
             ) : (
               <>
-                <Sparkles className="w-4 h-4" />
-                Create Deck
+                <Sparkles className="h-4 w-4" aria-hidden="true" />
+                Generate deck
               </>
             )}
           </button>
         </div>
-      </div>
-    </div>,
-    portalContainerRef.current
+      </form>
+    </Dialog>
   );
 };

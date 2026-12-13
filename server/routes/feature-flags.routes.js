@@ -1,5 +1,6 @@
 import express from 'express';
 import logger from '../utils/serverLogger.js';
+import { requireAdmin } from '../middleware/auth.middleware.js';
 
 const router = express.Router();
 
@@ -72,9 +73,9 @@ router.get('/:flagId', async (req, res) => {
 
 /**
  * PUT /api/feature-flags/:flagId
- * Update specific feature flag
+ * Update specific feature flag (administrators only)
  */
-router.put('/:flagId', async (req, res) => {
+router.put('/:flagId', requireAdmin, async (req, res) => {
   try {
     const { flagId } = req.params;
     const { enabled } = req.body;
@@ -121,9 +122,9 @@ router.put('/:flagId', async (req, res) => {
 
 /**
  * POST /api/feature-flags
- * Create new feature flag (for admin purposes)
+ * Create new feature flag (administrators only)
  */
-router.post('/', async (req, res) => {
+router.post('/', requireAdmin, async (req, res) => {
   try {
     const { id, name, description, enabled = false } = req.body;
     
@@ -170,9 +171,9 @@ router.post('/', async (req, res) => {
 
 /**
  * DELETE /api/feature-flags/:flagId
- * Delete feature flag (for admin purposes)
+ * Delete feature flag (administrators only)
  */
-router.delete('/:flagId', async (req, res) => {
+router.delete('/:flagId', requireAdmin, async (req, res) => {
   try {
     const { flagId } = req.params;
     

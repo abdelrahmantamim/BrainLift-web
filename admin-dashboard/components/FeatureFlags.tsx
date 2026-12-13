@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
 import { Switch } from '@headlessui/react'
-import Cookies from 'js-cookie'
+import { apiFetch } from '../lib/api'
 
 interface FeatureFlag {
   id: string
@@ -13,8 +13,6 @@ interface FeatureFlagsResponse {
   flags: FeatureFlag[]
 }
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'https://api.getbrainlift.app/api'
-
 export default function FeatureFlags() {
   const [flags, setFlags] = useState<FeatureFlag[]>([])
   const [loading, setLoading] = useState(true)
@@ -26,13 +24,9 @@ export default function FeatureFlags() {
       setLoading(true)
       setError(null)
       
-      const token = Cookies.get('adminToken')
-      const response = await fetch(`${API_URL}/feature-flags`, {
+      const response = await apiFetch('/feature-flags', {
         method: 'GET',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { 'Authorization': `Bearer ${token}` } : {}),
-        },
+        headers: { 'Content-Type': 'application/json' },
       })
 
       if (!response.ok) {
@@ -55,13 +49,9 @@ export default function FeatureFlags() {
       setUpdatingFlag(flagId)
       setError(null)
 
-      const token = Cookies.get('adminToken')
-      const response = await fetch(`${API_URL}/feature-flags/${flagId}`, {
+      const response = await apiFetch(`/feature-flags/${flagId}`, {
         method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { 'Authorization': `Bearer ${token}` } : {}),
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled })
       })
 

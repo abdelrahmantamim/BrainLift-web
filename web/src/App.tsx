@@ -1,11 +1,11 @@
 import { useEffect } from 'react';
 import { initializeAnalytics } from './utils/analytics';
-import { BrainLifting } from './components/common/BrainLifting';
 
 // Initialize PostHog analytics
 initializeAnalytics();
 import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClientProvider } from '@tanstack/react-query';
+import { queryClient } from './lib/queryClient';
 import { Toaster } from 'react-hot-toast';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { CelebrationProvider } from './contexts/CelebrationProvider';
@@ -14,6 +14,7 @@ import { LimitReachedModal } from './components/common/LimitReachedModal';
 // Layout
 import { Layout } from './components/layout/Layout';
 import { ProtectedRoute } from './components/auth/ProtectedRoute';
+import { AuthBootstrap } from './components/auth/AuthBootstrap';
 
 // Pages
 import { HomePage } from './pages/HomePage';
@@ -23,16 +24,19 @@ import { FlashcardsPage } from './pages/FlashcardsPage';
 import { FlashcardStudyPage } from './pages/FlashcardStudyPage';
 import { FlashcardReviewPage } from './pages/FlashcardReviewPage';
 import { FlashcardCreatePage } from './pages/FlashcardCreatePage';
+import { FlashcardEditPage } from './pages/FlashcardEditPage';
 import { QuizzesPage } from './pages/QuizzesPage';
 import { QuizCreatePage } from './pages/QuizCreatePage';
 import { QuizTakePage } from './pages/QuizTakePage';
+import { QuizEditPage } from './pages/QuizEditPage';
 import { ProfilePage } from './pages/ProfilePage';
 import { SettingsPage } from './pages/SettingsPage';
 import { LoginPage } from './pages/auth/LoginPage';
 import { RegisterPage } from './pages/auth/RegisterPage';
 import { ForgotPasswordPage } from './pages/auth/ForgotPasswordPage';
 import { ResetPasswordPage } from './pages/auth/ResetPasswordPage';
-import { AppleCallbackPage } from './pages/auth/AppleCallbackPage';
+import { OAuthCallbackPage } from './pages/auth/OAuthCallbackPage';
+import { CompleteProfilePage } from './pages/auth/CompleteProfilePage';
 import ModernLandingPage from './pages/ModernLandingPage';
 import LandingDesign4 from './pages/LandingDesign4';
 import LandingDesign6 from './pages/LandingDesign6';
@@ -44,53 +48,37 @@ import { ShareQuizPage } from './pages/ShareQuizPage';
 import { ShareFlashcardsPage } from './pages/ShareFlashcardsPage';
 import { SharePreviewPage } from './pages/SharePreviewPage';
 import { ShareMessagePage } from './pages/ShareMessagePage';
-import { TestEndpoints } from './pages/TestEndpoints';
 import TermsOfService from './pages/TermsOfService';
 import PrivacyPolicy from './pages/PrivacyPolicy';
 import HelpPage from './pages/HelpPage';
 import { NotFoundPage } from './pages/NotFoundPage';
 
 // Store
-import { useAuthStore } from './store/authStore';
 import { useUIStore } from './store/uiStore';
 
-// Create a client
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      staleTime: 5 * 60 * 1000, // 5 minutes
-      gcTime: 10 * 60 * 1000, // 10 minutes
-    },
-  },
-});
+/** Leaves the app for another site. The router can only move between its own pages. */
+function ExternalRedirect({ to }: { to: string }) {
+  useEffect(() => {
+    window.location.replace(to);
+  }, [to]);
+  return null;
+}
 
 function App() {
-  const checkAuth = useAuthStore((state) => state.checkAuth);
-  const isCheckingAuth = useAuthStore((state) => state.isCheckingAuth);
   const initSystemThemeListener = useUIStore((state) => state.initSystemThemeListener);
-
-  useEffect(() => {
-    checkAuth();
-  }, [checkAuth]);
 
   useEffect(() => {
     const unsubscribe = initSystemThemeListener();
     return unsubscribe;
   }, [initSystemThemeListener]);
 
-  if (isCheckingAuth) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-pg-cream">
-        <BrainLifting message="Loading..." />
-      </div>
-    );
-  }
-
   return (
     <ErrorBoundary>
       <QueryClientProvider client={queryClient}>
         <CelebrationProvider>
         <Router>
+          {/* Restores the session, starts sync, follows other tabs. Never blocks rendering. */}
+          <AuthBootstrap />
           <Routes>
           {/* Public routes */}
           <Route path="/" element={<ModernLandingPage />} />
@@ -114,7 +102,10 @@ function App() {
           <Route path="/auth/register" element={<RegisterPage />} />
           <Route path="/auth/forgot-password" element={<ForgotPasswordPage />} />
           <Route path="/auth/reset-password" element={<ResetPasswordPage />} />
-          <Route path="/auth/apple/callback" element={<AppleCallbackPage />} />
+          <Route path="/auth/callback" element={<OAuthCallbackPage />} />
+          <Route element={<ProtectedRoute onboarding />}>
+            <Route path="/auth/complete-profile" element={<CompleteProfilePage />} />
+          </Route>
 
           {/* Protected routes */}
           <Route element={<ProtectedRoute />}>
@@ -126,17 +117,18 @@ function App() {
               <Route path="/flashcards/create/manual" element={<FlashcardCreatePage />} />
               <Route path="/flashcards/:id/study" element={<FlashcardStudyPage />} />
               <Route path="/flashcards/:id/review" element={<FlashcardReviewPage />} />
+              <Route path="/flashcards/:id/edit" element={<FlashcardEditPage />} />
               <Route path="/quizzes" element={<QuizzesPage />} />
               <Route path="/quiz/create/manual" element={<QuizCreatePage />} />
               <Route path="/quiz/:id/take" element={<QuizTakePage />} />
+              <Route path="/quiz/:id/edit" element={<QuizEditPage />} />
               <Route path="/profile" element={<ProfilePage />} />
               <Route path="/settings" element={<SettingsPage />} />
-              <Route path="/test-endpoints" element={<TestEndpoints />} />
             </Route>
           </Route>
 
           {/* Admin routes */}
-          <Route path="/admin_dashboard" element={<Navigate to="https://getbrainlift.app/admin" />} />
+          <Route path="/admin_dashboard" element={<ExternalRedirect to="https://getbrainlift.app/admin" />} />
 
           {/* Catch all */}
           <Route path="*" element={<NotFoundPage />} />

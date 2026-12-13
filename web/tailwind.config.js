@@ -1,3 +1,8 @@
+// Palette colours come from CSS variables (they change with the theme). Going
+// through color-mix lets opacity modifiers such as `bg-pg-navy/10` work;
+// without it Tailwind emits nothing for them.
+const pg = (variable) => `color-mix(in srgb, var(${variable}) calc(<alpha-value> * 100%), transparent)`;
+
 /** @type {import('tailwindcss').Config} */
 export default {
   darkMode: ["class"],
@@ -48,16 +53,17 @@ export default {
         },
         // Playground palette
         pg: {
-          cream: 'var(--pg-cream)',
-          coral: 'var(--pg-coral)',
-          yellow: 'var(--pg-yellow)',
-          teal: 'var(--pg-teal)',
-          lilac: 'var(--pg-lilac)',
-          navy: 'var(--pg-navy)',
-          indigo: 'var(--pg-indigo)',
-          surface: 'var(--pg-surface)',
-          text: 'var(--pg-text)',
-          'text-secondary': 'var(--pg-text-secondary)',
+          cream: pg('--pg-cream'),
+          coral: pg('--pg-coral'),
+          yellow: pg('--pg-yellow'),
+          teal: pg('--pg-teal'),
+          lilac: pg('--pg-lilac'),
+          navy: pg('--pg-navy'),
+          indigo: pg('--pg-indigo'),
+          surface: pg('--pg-surface'),
+          text: pg('--pg-text'),
+          'text-secondary': pg('--pg-text-secondary'),
+          border: pg('--pg-border'),
         },
       },
       borderRadius: {

@@ -31,11 +31,12 @@ export const FeedbackForm: React.FC<FeedbackFormProps> = ({ isOpen, onClose }) =
 
     setIsSubmitting(true);
     try {
+      // silent: the catch below reports the failure; the global toast would say it twice.
       await api.post('/support/contact', {
         type,
         subject,
         message
-      });
+      }, { silent: true });
 
       toast.success('Message sent successfully! We\'ll get back to you soon.');
       onClose();

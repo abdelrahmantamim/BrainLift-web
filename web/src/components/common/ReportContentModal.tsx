@@ -53,10 +53,14 @@ export const ReportContentModal: React.FC<ReportContentModalProps> = ({
       });
       setState('success');
     } catch (error: unknown) {
-      const axiosError = error as { response?: { status?: number; data?: { error?: string } } };
+      // The server's error is a plain string on this route today and
+      // `{ message }` in the app-wide envelope; read either.
+      const axiosError = error as { response?: { status?: number; data?: { error?: string | { message?: string } | null; message?: string } | null } };
+      const body = axiosError.response?.data;
+      const serverMessage = typeof body?.error === 'string' ? body.error : body?.error?.message || body?.message || '';
       if (
         axiosError.response?.status === 400 &&
-        axiosError.response?.data?.error?.toLowerCase().includes('already reported')
+        serverMessage.toLowerCase().includes('already reported')
       ) {
         setState('duplicate');
       } else {

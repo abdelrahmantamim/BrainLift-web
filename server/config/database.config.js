@@ -1,187 +1,93 @@
-import { createClient } from '@supabase/supabase-js';
-import environments from './environments.js';
+import {
+  db,
+  getPool,
+  closePool,
+  checkDatabase,
+  withTransaction as runInTransaction,
+  isTransientDbError,
+} from '../db/index.js';
 
-let supabaseClient = null;
-let connectionPool = null;
-
-// Connection pool configuration based on environment
-const poolConfig = {
-  ...environments.current.db,
-  // Additional Supabase-specific options
-  auth: {
-    autoRefreshToken: true,
-    persistSession: false,
-    detectSessionInUrl: false
-  },
-  global: {
-    headers: {
-      'x-client-info': 'brainlift-server'
-    }
-  },
-  db: {
-    schema: 'public'
-  },
-  realtime: {
-    enabled: false // Disable realtime for server
-  }
-};
-
-// Initialize Supabase with connection pooling
+/**
+ * Thin compatibility layer over server/db. The pool is created lazily from
+ * DATABASE_URL, so "initialising" only reports whether the database answers:
+ * an unreachable database must not stop the process from starting.
+ */
 export function initializeDatabase() {
-  if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_KEY) {
-    throw new Error('Missing required database configuration');
+  if (!process.env.DATABASE_URL) {
+    console.error('[Database] DATABASE_URL is not set; database requests will fail until it is configured');
+    return db;
   }
-
-  try {
-    // Create Supabase client with pooling configuration
-    supabaseClient = createClient(
-      process.env.SUPABASE_URL,
-      process.env.SUPABASE_SERVICE_KEY,
-      {
-        ...poolConfig,
-        // Connection pool settings
-        db: {
-          ...poolConfig.db,
-          pool: {
-            min: poolConfig.poolMin,
-            max: poolConfig.poolMax,
-            idleTimeoutMillis: poolConfig.poolIdleTimeout,
-            createTimeoutMillis: 30000,
-            acquireTimeoutMillis: 30000,
-            createRetryIntervalMillis: 1000,
-            reapIntervalMillis: 1000,
-            statementTimeoutMillis: poolConfig.statementTimeout
-          }
-        }
-      }
-    );
-
-    console.log('[Database] Initialized with connection pooling:', {
-      min: poolConfig.poolMin,
-      max: poolConfig.poolMax,
-      idleTimeout: poolConfig.poolIdleTimeout
-    });
-
-    // Test connection
-    testConnection();
-
-    return supabaseClient;
-  } catch (error) {
-    console.error('[Database] Failed to initialize:', error);
-    throw error;
-  }
-}
-
-// Test database connection
-async function testConnection() {
-  try {
-    // Skip connection test for now - it's trying to hit REST endpoints
-    console.log('[Database] Skipping connection test - Supabase client initialized');
-  } catch (error) {
-    console.error('[Database] Connection test failed:', error);
-  }
+  checkDatabase().then((result) => {
+    if (result.ok) console.log('[Database] Connected');
+    else console.error('[Database] Not reachable yet (will keep retrying on demand):', result.error);
+  });
+  return db;
 }
 
 // Get database client
 export function getDatabase() {
-  if (!supabaseClient) {
-    throw new Error('Database not initialized');
-  }
-  return supabaseClient;
+  return db;
 }
 
-// Execute query with retry logic
+// Execute query with retry logic (only transient failures are worth retrying)
 export async function executeQuery(queryFn, retries = 3) {
   let lastError = null;
-  
+
   for (let i = 0; i < retries; i++) {
     try {
       return await queryFn();
     } catch (error) {
       lastError = error;
       console.error(`[Database] Query failed (attempt ${i + 1}/${retries}):`, error.message);
-      
+      if (!isTransientDbError(error)) break;
+
       // Wait before retry with exponential backoff
       if (i < retries - 1) {
         await new Promise(resolve => setTimeout(resolve, Math.pow(2, i) * 1000));
       }
     }
   }
-  
+
   throw lastError;
 }
 
-// Transaction wrapper
+/**
+ * Transaction wrapper. `operations` receives a transaction-bound helper with
+ * the same `from()` / `rpc()` shape as the database client, plus `query()`.
+ */
 export async function withTransaction(operations) {
-  const client = getDatabase();
-  
-  try {
-    // Start transaction
-    await client.rpc('begin_transaction');
-    
-    // Execute operations
-    const result = await operations(client);
-    
-    // Commit transaction
-    await client.rpc('commit_transaction');
-    
-    return result;
-  } catch (error) {
-    // Rollback transaction
-    await client.rpc('rollback_transaction').catch(console.error);
-    throw error;
-  }
+  return runInTransaction(operations);
 }
 
 // Monitor pool health
 export async function getPoolStats() {
   try {
-    const { data, error } = await supabaseClient
-      .rpc('get_connection_stats');
-    
-    if (error) throw error;
-    
+    const pool = getPool();
     return {
-      activeConnections: data.active_connections || 0,
-      idleConnections: data.idle_connections || 0,
-      totalConnections: data.total_connections || 0,
-      waitingRequests: data.waiting_requests || 0
+      activeConnections: pool.totalCount - pool.idleCount,
+      idleConnections: pool.idleCount,
+      totalConnections: pool.totalCount,
+      waitingRequests: pool.waitingCount
     };
   } catch (error) {
-    console.error('[Database] Failed to get pool stats:', error);
+    console.error('[Database] Failed to get pool stats:', error.message);
     return null;
   }
 }
 
 // Graceful shutdown
 export async function closeDatabase() {
-  if (supabaseClient) {
-    // Supabase doesn't expose direct pool closing, but we can clean up
-    console.log('[Database] Closing connections...');
-    supabaseClient = null;
-  }
+  console.log('[Database] Closing connections...');
+  await closePool();
 }
 
 // Health check
 export async function checkHealth() {
-  try {
-    const start = Date.now();
-    const { error } = await supabaseClient
-      .from('profiles')
-      .select('count')
-      .limit(1);
-    
-    const responseTime = Date.now() - start;
-    
-    return {
-      healthy: !error,
-      responseTime,
-      error: error?.message
-    };
-  } catch (error) {
-    return {
-      healthy: false,
-      error: error.message
-    };
-  }
+  const start = Date.now();
+  const result = await checkDatabase();
+  return {
+    healthy: result.ok,
+    responseTime: Date.now() - start,
+    error: result.ok ? undefined : result.error
+  };
 }

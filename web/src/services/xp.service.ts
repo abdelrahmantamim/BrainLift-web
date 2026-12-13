@@ -74,12 +74,14 @@ class XPService {
     sourceId?: string;
     metadata?: Record<string, unknown>;
   }): Promise<XPAwardResult> {
-    const response = await api.post<XPAwardResult>('/xp/award', params);
+    // XP is awarded by the app as a side effect of studying, never as the
+    // thing the student asked for: a failure must not interrupt them.
+    const response = await api.post<XPAwardResult>('/xp/award', params, { silent: true });
     return response.data;
   }
 
   async claimDailyLogin(): Promise<XPAwardResult> {
-    const response = await api.post<XPAwardResult>('/xp/daily-login');
+    const response = await api.post<XPAwardResult>('/xp/daily-login', undefined, { silent: true });
     return response.data;
   }
 

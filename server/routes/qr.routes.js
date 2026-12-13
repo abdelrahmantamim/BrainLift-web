@@ -1,7 +1,7 @@
 import express from 'express';
 const router = express.Router();
 import QRCode from 'qrcode';
-import { getSupabase } from '../config/services.config.js';
+import { getDb } from '../config/services.config.js';
 
 // Generate QR code for share link
 router.get('/:shareId', async (req, res) => {
@@ -10,8 +10,8 @@ router.get('/:shareId', async (req, res) => {
     const { size = 'medium', format = 'png' } = req.query;
     
     // Verify share link exists
-    const supabase = getSupabase();
-    const { data: shareLink, error } = await supabase
+    const db = getDb();
+    const { data: shareLink, error } = await db
       .from('shareable_links')
       .select('share_id, is_active')
       .eq('share_id', shareId)
@@ -77,8 +77,8 @@ router.get('/:shareId/branded', async (req, res) => {
     const { size = 'medium' } = req.query;
     
     // Verify share link exists
-    const supabase = getSupabase();
-    const { data: shareLink, error } = await supabase
+    const db = getDb();
+    const { data: shareLink, error } = await db
       .from('shareable_links')
       .select('share_id, is_active, title, content_type')
       .eq('share_id', shareId)

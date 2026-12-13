@@ -6,7 +6,7 @@ interface LayoutProps {
 }
 
 export default function Layout({ children }: LayoutProps) {
-  const { user, logout } = useAuth()
+  const { user, logout, connectionError, checkAuth } = useAuth()
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false)
 
   return (
@@ -76,6 +76,21 @@ export default function Layout({ children }: LayoutProps) {
           </div>
         </div>
       </nav>
+      {connectionError && (
+        <div className="bg-yellow-50 border-b border-yellow-200" role="alert" data-testid="auth-unavailable">
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-2 flex items-center justify-between gap-4">
+            <p className="text-sm text-yellow-800">{connectionError} You are still signed in.</p>
+            <button
+              type="button"
+              onClick={() => checkAuth()}
+              data-testid="auth-retry"
+              className="flex-shrink-0 text-sm font-medium text-yellow-900 underline hover:no-underline"
+            >
+              Retry
+            </button>
+          </div>
+        </div>
+      )}
       <main>{children}</main>
     </div>
   )

@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react'
 import axios from 'axios'
 import toast from 'react-hot-toast'
 import Cookies from 'js-cookie'
+import { API_URL } from '../lib/api'
 
 interface AIModel {
   id: string
@@ -47,8 +48,6 @@ export default function ModelSettings() {
     cost_per_1k_tokens: 0,
     is_active: true
   })
-
-  const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001/api'
 
   useEffect(() => {
     fetchData()

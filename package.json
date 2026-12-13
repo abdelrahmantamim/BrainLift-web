@@ -6,9 +6,8 @@
     "dev": "npm run dev:server & npm run dev:web",
     "dev:web": "cd web && npm run dev",
     "dev:server": "cd server && npm run dev",
-    "build": "npm run build:shared && npm run build:server && npm run build:web",
+    "build": "npm run build:shared && npm run build:web",
     "build:web": "cd web && npm run build",
-    "build:server": "cd server && npm run build",
     "build:shared": "cd shared && npm run build",
     "install:all": "npm install && cd web && npm install && cd ../server && npm install && cd ../shared && npm install",
     "test": "npm run test:web && npm run test:server",
@@ -16,7 +15,11 @@
     "test:server": "cd server && npm test",
     "lint": "npm run lint:web && npm run lint:server",
     "lint:web": "cd web && npm run lint",
-    "lint:server": "cd server && npm run lint"
+    "lint:server": "cd server && npm run lint",
+    "db:migrate": "cd server && npm run db:migrate",
+    "db:rehearse": "cd server && npm run db:rehearse",
+    "test:server:integration": "cd server && npm run test:integration",
+    "test:e2e": "cd web && npm run test:e2e"
   },
   "devDependencies": {
     "concurrently": "^8.2.2",

@@ -1,11 +1,11 @@
-import { getSupabase } from '../config/services.config.js';
+import { getDb } from '../config/services.config.js';
 import logger from '../utils/serverLogger.js';
 import { EventEmitter } from 'events';
 
 class ViralEventMonitor extends EventEmitter {
   constructor() {
     super();
-    this.supabase = null;
+    this.db = null;
     this.metrics = {
       sharesPerMinute: 0,
       newUsersPerMinute: 0,
@@ -27,15 +27,15 @@ class ViralEventMonitor extends EventEmitter {
     this.alertCooldown = 5 * 60 * 1000; // 5 minutes between alerts
   }
 
-  getSupabaseClient() {
-    if (!this.supabase) {
+  getDbClient() {
+    if (!this.db) {
       try {
-        this.supabase = getSupabase();
+        this.db = getDb();
       } catch (error) {
-        logger.error('ViralEventMonitor', 'Failed to initialize Supabase:', error);
+        logger.error('ViralEventMonitor', 'Failed to get the database helper:', error);
       }
     }
-    return this.supabase;
+    return this.db;
   }
 
   /**
@@ -70,15 +70,15 @@ class ViralEventMonitor extends EventEmitter {
    */
   async getMetrics() {
     try {
-      const supabase = this.getSupabaseClient();
-      if (!supabase) return this.metrics;
+      const db = this.getDbClient();
+      if (!db) return this.metrics;
 
       const now = new Date();
       const oneMinuteAgo = new Date(now - 60 * 1000);
       const oneSecondAgo = new Date(now - 1000);
 
       // Get shares per minute
-      const { count: shareCount } = await supabase
+      const { count: shareCount } = await db
         .from('shareable_links')
         .select('*', { count: 'exact', head: true })
         .gte('created_at', oneMinuteAgo.toISOString());
@@ -86,7 +86,7 @@ class ViralEventMonitor extends EventEmitter {
       this.metrics.sharesPerMinute = shareCount || 0;
 
       // Get new users per minute
-      const { count: userCount } = await supabase
+      const { count: userCount } = await db
         .from('profiles')
         .select('*', { count: 'exact', head: true })
         .gte('created_at', oneMinuteAgo.toISOString());
@@ -94,7 +94,7 @@ class ViralEventMonitor extends EventEmitter {
       this.metrics.newUsersPerMinute = userCount || 0;
 
       // Get imports per minute
-      const { count: importCount } = await supabase
+      const { count: importCount } = await db
         .from('share_access_logs')
         .select('*', { count: 'exact', head: true })
         .eq('action', 'imported')
@@ -103,7 +103,7 @@ class ViralEventMonitor extends EventEmitter {
       this.metrics.importsPerMinute = importCount || 0;
 
       // Get notifications per minute
-      const { count: notificationCount } = await supabase
+      const { count: notificationCount } = await db
         .from('push_notifications')
         .select('*', { count: 'exact', head: true })
         .gte('created_at', oneMinuteAgo.toISOString());
@@ -127,12 +127,12 @@ class ViralEventMonitor extends EventEmitter {
   async getAPIRequestRate() {
     // In production, this would query Redis or an API gateway
     // For now, we'll estimate based on database activity
-    const supabase = this.getSupabaseClient();
-    if (!supabase) return 0;
+    const db = this.getDbClient();
+    if (!db) return 0;
 
     try {
       const oneSecondAgo = new Date(Date.now() - 1000);
-      const { count } = await supabase
+      const { count } = await db
         .from('audit_logs')
         .select('*', { count: 'exact', head: true })
         .gte('created_at', oneSecondAgo.toISOString());
@@ -201,9 +201,9 @@ class ViralEventMonitor extends EventEmitter {
     this.emit('viral-event-started', { conditions, metrics });
 
     // Record viral event in database
-    const supabase = this.getSupabaseClient();
-    if (supabase) {
-      await supabase.from('viral_events').insert({
+    const db = this.getDbClient();
+    if (db) {
+      await db.from('viral_events').insert({
         event_type: 'viral_surge_detected',
         metrics: metrics,
         conditions: conditions,
@@ -237,10 +237,10 @@ class ViralEventMonitor extends EventEmitter {
     this.emit('viral-event-ended', { metrics: this.metrics });
 
     // Update database
-    const supabase = this.getSupabaseClient();
-    if (supabase) {
+    const db = this.getDbClient();
+    if (db) {
       // Find and update the most recent viral event
-      const { data: events } = await supabase
+      const { data: events } = await db
         .from('viral_events')
         .select('id')
         .is('ended_at', null)
@@ -248,7 +248,7 @@ class ViralEventMonitor extends EventEmitter {
         .limit(1);
       
       if (events && events.length > 0) {
-        await supabase
+        await db
           .from('viral_events')
           .update({ ended_at: new Date().toISOString() })
           .eq('id', events[0].id);
@@ -272,10 +272,10 @@ class ViralEventMonitor extends EventEmitter {
 
     // Could also send push notifications to admin users
     try {
-      const supabase = this.getSupabaseClient();
-      if (supabase) {
+      const db = this.getDbClient();
+      if (db) {
         // Get admin users
-        const { data: admins } = await supabase
+        const { data: admins } = await db
           .from('profiles')
           .select('id, email')
           .like('email', '%@getbrainlift.app');
@@ -294,7 +294,7 @@ class ViralEventMonitor extends EventEmitter {
             created_at: new Date().toISOString()
           }));
           
-          await supabase.from('push_notifications').insert(notifications);
+          await db.from('push_notifications').insert(notifications);
         }
       }
     } catch (error) {
@@ -307,13 +307,13 @@ class ViralEventMonitor extends EventEmitter {
    */
   async getViralEventHistory(days = 30) {
     try {
-      const supabase = this.getSupabaseClient();
-      if (!supabase) return [];
+      const db = this.getDbClient();
+      if (!db) return [];
 
       const cutoffDate = new Date();
       cutoffDate.setDate(cutoffDate.getDate() - days);
 
-      const { data: events, error } = await supabase
+      const { data: events, error } = await db
         .from('viral_events')
         .select('*')
         .gte('started_at', cutoffDate.toISOString())
@@ -356,7 +356,7 @@ class ViralEventMonitor extends EventEmitter {
 // Create singleton instance
 const viralEventMonitor = new ViralEventMonitor();
 
-// NOTE: Auto-start disabled to save Supabase egress (~14,400 queries/day).
+// NOTE: Auto-start disabled to save database queries (~14,400 a day).
 // Re-enable when the app has real traffic and viral detection is needed.
 // To start manually: viralEventMonitor.startMonitoring()
 // setTimeout(() => {

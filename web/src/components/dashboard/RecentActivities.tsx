@@ -8,6 +8,8 @@ interface RecentActivitiesProps {
   activities: RecentActivity[];
   isLoading?: boolean;
   error?: string | null;
+  /** Reloads the list in place. Without it the error state has no button. */
+  onRetry?: () => void;
 }
 
 const getIconComponent = (iconName: string) => {
@@ -42,83 +44,83 @@ const ActivityItem: React.FC<{ activity: RecentActivity }> = ({ activity }) => {
   const iconColor = getIconColor(activity.type);
 
   return (
-    <div className="flex items-center gap-3 p-3 rounded-lg hover:bg-pg-navy/5 transition-colors group">
-      <div className={`${iconColor} transition-transform group-hover:scale-110`}>
+    <li className="flex flex-wrap items-center gap-x-3 gap-y-1 p-3 rounded-lg">
+      <div className={`${iconColor} shrink-0`}>
         <IconComponent className="w-5 h-5" />
       </div>
-      <div className="flex-1 min-w-0">
+      <div className="flex-1 min-w-[8rem]">
         <p className="font-heading font-semibold truncate text-pg-navy">{activity.title}</p>
         <p className="text-sm text-pg-text-secondary truncate font-body">{activity.description}</p>
       </div>
       <div className="flex items-center gap-2 flex-shrink-0">
         {activity.pointsEarned > 0 && (
-          <span className="text-xs font-heading font-semibold px-2.5 py-1 rounded-lg border-2 border-pg-navy bg-pg-yellow/20 text-pg-yellow whitespace-nowrap">
+          <span className="text-xs font-heading font-semibold tabular-nums px-2.5 py-1 rounded-lg border-2 border-pg-navy bg-pg-cream text-pg-text whitespace-nowrap">
             +{activity.pointsEarned} pts
           </span>
         )}
-        <span className="text-xs font-body px-2.5 py-1 rounded-lg border-2 border-pg-navy/30 bg-pg-cream text-pg-text-secondary whitespace-nowrap">
+        <span className="text-xs font-body text-pg-text-secondary whitespace-nowrap">
           {safeFormatDistanceToNow(activity.timestamp, { addSuffix: true })}
         </span>
       </div>
-    </div>
+    </li>
   );
 };
 
 const EmptyState: React.FC = () => (
-  <div className="text-center py-12">
-    <CheckCircle className="w-12 h-12 text-pg-text-secondary mx-auto mb-3" />
-    <h3 className="text-lg font-heading font-bold text-pg-navy mb-2">No recent activities</h3>
-    <p className="text-sm text-pg-text-secondary font-body">Start learning to see your progress here!</p>
+  <div className="text-center py-8" data-testid="activities-empty">
+    <CheckCircle className="w-8 h-8 text-pg-text-secondary mx-auto mb-3" />
+    <h3 className="text-lg font-heading font-bold text-pg-navy mb-1">No recent activity</h3>
+    <p className="text-sm text-pg-text-secondary font-body">Start learning to see your progress here.</p>
   </div>
 );
 
-const ErrorState: React.FC<{ error: string; onRetry: () => void }> = ({ error, onRetry }) => (
-  <div className="text-center py-8">
-    <div className="text-pg-coral mb-3">
-      <MessageSquare className="w-8 h-8 mx-auto" />
-    </div>
-    <h3 className="text-lg font-heading font-bold text-pg-navy mb-2">Failed to load activities</h3>
-    <p className="text-sm text-pg-text-secondary mb-4 font-body">{error}</p>
-    <button
-      onClick={onRetry}
-      className="px-4 py-2 bg-pg-coral hover:bg-pg-coral/80 text-white rounded-lg transition-colors font-heading font-semibold border-2 border-pg-navy shadow-clay-coral"
-    >
-      Try Again
-    </button>
+const ErrorState: React.FC<{ error: string; onRetry?: () => void }> = ({ error, onRetry }) => (
+  <div className="flex flex-wrap items-center justify-between gap-3 py-4" data-testid="activities-error">
+    <p className="min-w-0 text-sm text-pg-text font-body">{error}</p>
+    {onRetry && (
+      <button
+        type="button"
+        onClick={onRetry}
+        className="shrink-0 px-3 py-1.5 rounded-lg border-2 border-pg-navy text-sm font-heading font-semibold text-pg-navy hover:bg-pg-cream transition-colors"
+      >
+        Try again
+      </button>
+    )}
   </div>
 );
 
 export const RecentActivities: React.FC<RecentActivitiesProps> = ({
   activities,
   isLoading = false,
-  error = null
+  error = null,
+  onRetry
 }) => {
-  const handleRetry = () => {
-    window.location.reload(); // Simple retry - in a real app you might want to call a retry function
-  };
+  // What is already on screen stays there while a refresh runs or after one
+  // fails; the skeleton and the error are for when there is nothing to show.
+  const hasActivities = activities.length > 0;
 
   return (
-    <div className="pg-card shadow-clay-teal p-6">
-      <h2 className="text-2xl font-heading font-bold mb-4 text-pg-navy">Recent Activity</h2>
+    <section aria-labelledby="recent-activity-heading" data-testid="recent-activity" className="rounded-2xl border-2 border-[color:var(--pg-border)] bg-pg-surface shadow-clay-teal p-4 sm:p-6">
+      <h2 id="recent-activity-heading" className="text-xl font-heading font-bold mb-4 text-pg-navy">Recent activity</h2>
 
-      {isLoading ? (
+      {hasActivities ? (
+        <ul className="space-y-2">
+          {activities.map((activity) => (
+            <ActivityItem key={activity.id} activity={activity} />
+          ))}
+        </ul>
+      ) : isLoading ? (
         <div className="space-y-3">
           {Array.from({ length: 5 }).map((_, index) => (
             <ActivityItemSkeleton key={index} />
           ))}
         </div>
       ) : error ? (
-        <ErrorState error={error} onRetry={handleRetry} />
-      ) : activities.length === 0 ? (
-        <EmptyState />
+        <ErrorState error={error} onRetry={onRetry} />
       ) : (
-        <div className="space-y-2">
-          {activities.map((activity) => (
-            <ActivityItem key={activity.id} activity={activity} />
-          ))}
-        </div>
+        <EmptyState />
       )}
-    </div>
+    </section>
   );
 };
 

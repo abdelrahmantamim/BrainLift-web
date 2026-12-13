@@ -1,24 +1,24 @@
 import crypto from 'crypto';
-import { getSupabase } from '../config/services.config.js';
+import { getDb } from '../config/services.config.js';
 import logger from '../utils/serverLogger.js';
 import { UAParser } from 'ua-parser-js';
 
 class DeviceFingerprintService {
   constructor() {
-    this.supabase = null;
+    this.db = null;
     this.fingerprintCache = new Map();
     this.cacheTTL = 5 * 60 * 1000; // 5 minutes
   }
 
-  getSupabaseClient() {
-    if (!this.supabase) {
+  getDbClient() {
+    if (!this.db) {
       try {
-        this.supabase = getSupabase();
+        this.db = getDb();
       } catch (error) {
-        logger.error('DeviceFingerprint', 'Failed to initialize Supabase:', error);
+        logger.error('DeviceFingerprint', 'Failed to get the database helper:', error);
       }
     }
-    return this.supabase;
+    return this.db;
   }
 
   /**
@@ -76,8 +76,8 @@ class DeviceFingerprintService {
    */
   async checkDeviceTrust(fingerprint, userId, ip) {
     try {
-      const supabase = this.getSupabaseClient();
-      if (!supabase) return { trusted: true, reason: 'service_unavailable' };
+      const db = this.getDbClient();
+      if (!db) return { trusted: true, reason: 'service_unavailable' };
 
       // Check cache first
       const cacheKey = `${fingerprint}:${userId}`;
@@ -87,7 +87,7 @@ class DeviceFingerprintService {
       }
 
       // Check for multiple accounts on same device
-      const { data: deviceUsers, error: deviceError } = await supabase
+      const { data: deviceUsers, error: deviceError } = await db
         .from('device_fingerprints')
         .select('user_id, created_at')
         .eq('fingerprint', fingerprint)
@@ -133,7 +133,7 @@ class DeviceFingerprintService {
       }
 
       // Check for IP/device mismatch patterns
-      const { data: ipHistory } = await supabase
+      const { data: ipHistory } = await db
         .from('device_fingerprints')
         .select('ip_address')
         .eq('fingerprint', fingerprint)
@@ -174,11 +174,11 @@ class DeviceFingerprintService {
    */
   async recordFingerprint(fingerprint, userId, ip, components) {
     try {
-      const supabase = this.getSupabaseClient();
-      if (!supabase) return false;
+      const db = this.getDbClient();
+      if (!db) return false;
 
       // First, check if the fingerprint exists
-      const { data: existing } = await supabase
+      const { data: existing } = await db
         .from('device_fingerprints')
         .select('access_count')
         .eq('fingerprint', fingerprint)
@@ -186,7 +186,7 @@ class DeviceFingerprintService {
         .single();
 
       // Upsert device fingerprint with incremented count
-      const { error } = await supabase
+      const { error } = await db
         .from('device_fingerprints')
         .upsert({
           fingerprint: fingerprint,
@@ -216,16 +216,16 @@ class DeviceFingerprintService {
    */
   async checkReferralFraud(referrerId, referredId) {
     try {
-      const supabase = this.getSupabaseClient();
-      if (!supabase) return { allowed: true };
+      const db = this.getDbClient();
+      if (!db) return { allowed: true };
 
       // Get fingerprints for both users
-      const { data: referrerDevices } = await supabase
+      const { data: referrerDevices } = await db
         .from('device_fingerprints')
         .select('fingerprint')
         .eq('user_id', referrerId);
 
-      const { data: referredDevices } = await supabase
+      const { data: referredDevices } = await db
         .from('device_fingerprints')
         .select('fingerprint')
         .eq('user_id', referredId);
@@ -261,10 +261,10 @@ class DeviceFingerprintService {
    */
   async getUserDeviceHistory(userId) {
     try {
-      const supabase = this.getSupabaseClient();
-      if (!supabase) return [];
+      const db = this.getDbClient();
+      if (!db) return [];
 
-      const { data: devices, error } = await supabase
+      const { data: devices, error } = await db
         .from('device_fingerprints')
         .select('*')
         .eq('user_id', userId)
@@ -287,13 +287,13 @@ class DeviceFingerprintService {
    */
   async cleanupOldFingerprints(daysToKeep = 90) {
     try {
-      const supabase = this.getSupabaseClient();
-      if (!supabase) return;
+      const db = this.getDbClient();
+      if (!db) return;
 
       const cutoffDate = new Date();
       cutoffDate.setDate(cutoffDate.getDate() - daysToKeep);
 
-      const { error } = await supabase
+      const { error } = await db
         .from('device_fingerprints')
         .delete()
         .lt('last_seen', cutoffDate.toISOString());
